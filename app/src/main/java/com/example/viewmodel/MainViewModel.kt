@@ -8,11 +8,11 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.R
 import com.example.data.GoogleYouTubeAuthHelper
 import com.example.data.StreamPreferences
 import com.example.data.YouTubeApiClient
 import com.example.data.YouTubeAuthOutcome
+import com.google.android.gms.auth.api.identity.Identity
 import com.example.service.StreamEngineState
 import com.example.service.StreamState
 import com.example.service.StreamingForegroundService
@@ -53,6 +53,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val youtubeChannelTitle: StateFlow<String> = prefs.youtubeChannelTitleFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
     val youtubeChannelHandle: StateFlow<String> = prefs.youtubeChannelHandleFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
     val youtubeSubscriberCount: StateFlow<String> = prefs.youtubeSubscriberCountFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val youtubeBroadcastId: StateFlow<String> = prefs.youtubeBroadcastIdFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val youtubeWatchUrl: StateFlow<String> = prefs.youtubeWatchUrlFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
     private val _authLoading = MutableStateFlow(false)
     val authLoading: StateFlow<Boolean> = _authLoading.asStateFlow()
@@ -60,8 +62,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _authMessage = MutableStateFlow<String?>(null)
     val authMessage: StateFlow<String?> = _authMessage.asStateFlow()
 
-    private val _pendingEmail = MutableStateFlow("")
-    private val _pendingDisplayName = MutableStateFlow("")
+    private var startingStream = false
 
     private val _playlistItems = MutableStateFlow<List<PlaylistItem>>(emptyList())
     val playlistItems: StateFlow<List<PlaylistItem>> = _playlistItems.asStateFlow()
@@ -210,6 +211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startStream() {
+        if (startingStream) return
         val context = getApplication<Application>()
         val uris = _playlistItems.value.map { it.uri }
         val names = _playlistItems.value.map { it.name }
@@ -218,8 +220,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             StreamEngineState.addLog("Cannot start stream: Playlist is empty.")
             return
         }
+
+        if (connectedEmail.value.isNotBlank()) {
+            startingStream = true
+            viewModelScope.launch {
+                try {
+                    val silentToken = GoogleYouTubeAuthHelper.tryGetSilentAccessToken(context)
+                    if (silentToken != null) {
+                        StreamEngineState.addLog("Preparing auto-start YouTube Live broadcast...")
+                        try {
+                            val broadcast = YouTubeApiClient.ensureAutoStartLiveBroadcast(silentToken)
+                            prefs.saveBroadcastInfo(broadcast.broadcastId, broadcast.watchUrl)
+                            _serverUrl.value = broadcast.ingestionAddress
+                            _streamKey.value = broadcast.streamKey
+                            prefs.saveServerUrl(broadcast.ingestionAddress)
+                            prefs.saveStreamKey(broadcast.streamKey)
+                            StreamEngineState.addLog("YouTube Live READY (${broadcast.lifeCycleStatus}): ${broadcast.watchUrl}")
+                        } catch (e: Exception) {
+                            StreamEngineState.addLog("Auto-broadcast check skipped: ${e.message}")
+                        }
+                    }
+                    launchStreamingService(uris, names)
+                } finally {
+                    startingStream = false
+                }
+            }
+        } else {
+            launchStreamingService(uris, names)
+        }
+    }
+
+    private fun launchStreamingService(uris: List<String>, names: List<String>) {
+        val context = getApplication<Application>()
         if (_streamKey.value.isBlank()) {
-            StreamEngineState.addLog("Cannot start stream: Enter your YouTube Stream Key first.")
+            StreamEngineState.addLog("Cannot start stream: Enter your YouTube Stream Key or tap Sync / Create Live first.")
             return
         }
 
@@ -265,16 +299,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _authLoading.value = true
             _authMessage.value = null
             try {
-                val webClientId = activity.getString(R.string.google_web_client_id)
-                StreamEngineState.addLog("Starting Google Sign-In...")
-                val account = GoogleYouTubeAuthHelper.signInWithGoogle(activity, webClientId)
-                _pendingEmail.value = account.email
-                _pendingDisplayName.value = account.displayName
-                StreamEngineState.addLog("Signed in as ${account.email}. Requesting YouTube channel access...")
-
+                StreamEngineState.addLog("Starting Google & YouTube authorization...")
                 when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
                     is YouTubeAuthOutcome.Authorized -> {
-                        syncChannelAndStreamKey(auth.accessToken, account.email, account.displayName)
+                        syncChannelAndStreamKey(auth.accessToken)
                     }
                     is YouTubeAuthOutcome.NeedsConsent -> {
                         _authLoading.value = false
@@ -299,14 +327,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _authLoading.value = true
             _authMessage.value = null
             try {
-                val email = connectedEmail.value.ifBlank { _pendingEmail.value }
-                val name = connectedDisplayName.value.ifBlank { _pendingDisplayName.value }
-                _pendingEmail.value = email
-                _pendingDisplayName.value = name
-
+                StreamEngineState.addLog("Syncing YouTube channel & auto-start Live broadcast...")
                 when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
                     is YouTubeAuthOutcome.Authorized -> {
-                        syncChannelAndStreamKey(auth.accessToken, email, name)
+                        syncChannelAndStreamKey(auth.accessToken)
                     }
                     is YouTubeAuthOutcome.NeedsConsent -> {
                         _authLoading.value = false
@@ -328,9 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _authMessage.value = null
             try {
                 val token = GoogleYouTubeAuthHelper.extractTokenFromConsentResult(activity, data)
-                val email = _pendingEmail.value.ifBlank { connectedEmail.value }
-                val name = _pendingDisplayName.value.ifBlank { connectedDisplayName.value }
-                syncChannelAndStreamKey(token, email, name)
+                syncChannelAndStreamKey(token)
             } catch (e: Exception) {
                 val msg = e.message ?: "YouTube permission was denied."
                 _authMessage.value = msg
@@ -340,12 +362,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun syncChannelAndStreamKey(
-        accessToken: String,
-        email: String,
-        displayName: String
-    ) {
+    fun onYouTubeConsentCancelled(activity: Activity, resultCode: Int, data: Intent?) {
+        val detail = try {
+            if (data != null) {
+                Identity.getAuthorizationClient(activity).getAuthorizationResultFromIntent(data)
+                "Sign-in cancelled (resultCode=$resultCode)."
+            } else {
+                "Sign-in cancelled (resultCode=$resultCode). Check Android OAuth Client (SHA-1 & package 'com.aistudio.loopstreampro.kzvqrm') and add your Gmail under Test Users in Google Cloud Console."
+            }
+        } catch (e: Exception) {
+            GoogleYouTubeAuthHelper.formatGoogleError(e)
+        }
+        _authMessage.value = detail
+        _authLoading.value = false
+        StreamEngineState.addLog("Google/YouTube consent cancelled: $detail")
+    }
+
+    private suspend fun syncChannelAndStreamKey(accessToken: String) {
         try {
+            val userInfo = try {
+                YouTubeApiClient.fetchGoogleUserInfo(accessToken)
+            } catch (_: Exception) {
+                null
+            }
+            val email = userInfo?.email?.takeIf { it.isNotBlank() }
+                ?: connectedEmail.value.ifBlank { "Google Account" }
+            val displayName = userInfo?.name?.takeIf { it.isNotBlank() }
+                ?: connectedDisplayName.value.ifBlank { email }
+
             val channel = YouTubeApiClient.fetchMyChannel(accessToken)
             prefs.saveConnectedAccount(
                 email = email,
@@ -355,25 +399,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 channelHandle = channel.customUrl,
                 subscriberCount = channel.subscriberCount
             )
-            StreamEngineState.addLog("Connected YouTube channel: ${channel.title} (${channel.customUrl.ifBlank { channel.channelId }})")
+            StreamEngineState.addLog("Connected $email -> YouTube: ${channel.title} (${channel.customUrl.ifBlank { channel.channelId }})")
 
-            val liveStream = try {
-                YouTubeApiClient.fetchReusableLiveStream(accessToken)
+            val broadcast = try {
+                YouTubeApiClient.ensureAutoStartLiveBroadcast(accessToken)
             } catch (e: Exception) {
-                StreamEngineState.addLog("Note: could not auto-fetch stream key (${e.message}). Paste it manually if needed.")
+                StreamEngineState.addLog("Auto-start broadcast failed (${e.message}). Trying existing stream key...")
                 null
             }
 
-            if (liveStream != null) {
-                _serverUrl.value = liveStream.ingestionAddress
-                _streamKey.value = liveStream.streamKey
-                prefs.saveServerUrl(liveStream.ingestionAddress)
-                prefs.saveStreamKey(liveStream.streamKey)
-                _authMessage.value = "Channel linked & Stream Key synced (${liveStream.title})."
-                StreamEngineState.addLog("Synced Stream Key from YouTube: ${liveStream.title} (${liveStream.streamStatus})")
+            if (broadcast != null) {
+                prefs.saveBroadcastInfo(broadcast.broadcastId, broadcast.watchUrl)
+                _serverUrl.value = broadcast.ingestionAddress
+                _streamKey.value = broadcast.streamKey
+                prefs.saveServerUrl(broadcast.ingestionAddress)
+                prefs.saveStreamKey(broadcast.streamKey)
+                _authMessage.value = "Live broadcast READY (PUBLIC, auto-start)! Tap Start Live Stream — it will go LIVE on YouTube automatically."
+                StreamEngineState.addLog("Auto-start YouTube Live bound: ${broadcast.title} (${broadcast.lifeCycleStatus})")
+                StreamEngineState.addLog("Watch URL: ${broadcast.watchUrl}")
             } else {
-                _authMessage.value = "Channel linked! No reusable live stream found — open YouTube Studio once to enable Live & create a key."
-                StreamEngineState.addLog("No existing YouTube live stream found. Enable Live in YouTube Studio or paste your key manually.")
+                val liveStream = try {
+                    YouTubeApiClient.fetchReusableLiveStream(accessToken)
+                } catch (e: Exception) {
+                    StreamEngineState.addLog("Note: could not auto-fetch stream key (${e.message}). Paste it manually if needed.")
+                    null
+                }
+                if (liveStream != null) {
+                    _serverUrl.value = liveStream.ingestionAddress
+                    _streamKey.value = liveStream.streamKey
+                    prefs.saveServerUrl(liveStream.ingestionAddress)
+                    prefs.saveStreamKey(liveStream.streamKey)
+                    _authMessage.value = "Stream Key synced (${liveStream.title}). Could not auto-create broadcast — enable Live in YouTube Studio or tap Sync / Create Live again."
+                    StreamEngineState.addLog("Synced Stream Key from YouTube: ${liveStream.title} (${liveStream.streamStatus})")
+                } else {
+                    _authMessage.value = "Channel linked! Enable Live Streaming in YouTube Studio once, then tap Sync / Create Live."
+                    StreamEngineState.addLog("No existing YouTube live stream found. Enable Live in YouTube Studio or paste your key manually.")
+                }
             }
         } catch (e: Exception) {
             val msg = e.message ?: "Failed to load YouTube channel."
@@ -388,8 +449,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             GoogleYouTubeAuthHelper.clearSession(getApplication())
             prefs.clearConnectedAccount()
-            _pendingEmail.value = ""
-            _pendingDisplayName.value = ""
             _authMessage.value = null
             StreamEngineState.addLog("Disconnected Google/YouTube account.")
         }

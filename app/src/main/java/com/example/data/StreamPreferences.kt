@@ -34,6 +34,8 @@ class StreamPreferences(private val context: Context) {
         val YOUTUBE_CHANNEL_TITLE = stringPreferencesKey("youtube_channel_title")
         val YOUTUBE_CHANNEL_HANDLE = stringPreferencesKey("youtube_channel_handle")
         val YOUTUBE_SUBSCRIBER_COUNT = stringPreferencesKey("youtube_subscriber_count")
+        val YOUTUBE_BROADCAST_ID = stringPreferencesKey("youtube_broadcast_id")
+        val YOUTUBE_WATCH_URL = stringPreferencesKey("youtube_watch_url")
     }
 
     val serverUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[SERVER_URL] ?: "rtmps://a.rtmps.youtube.com/live2" }
@@ -65,6 +67,8 @@ class StreamPreferences(private val context: Context) {
     val youtubeChannelTitleFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_CHANNEL_TITLE] ?: "" }
     val youtubeChannelHandleFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_CHANNEL_HANDLE] ?: "" }
     val youtubeSubscriberCountFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_SUBSCRIBER_COUNT] ?: "" }
+    val youtubeBroadcastIdFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_BROADCAST_ID] ?: "" }
+    val youtubeWatchUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_WATCH_URL] ?: "" }
 
     suspend fun saveServerUrl(url: String) { context.dataStore.edit { it[SERVER_URL] = url } }
     suspend fun saveStreamKey(key: String) { context.dataStore.edit { it[STREAM_KEY] = key } }
@@ -122,6 +126,13 @@ class StreamPreferences(private val context: Context) {
         }
     }
 
+    suspend fun saveBroadcastInfo(broadcastId: String, watchUrl: String) {
+        context.dataStore.edit { prefs ->
+            prefs[YOUTUBE_BROADCAST_ID] = broadcastId
+            prefs[YOUTUBE_WATCH_URL] = watchUrl
+        }
+    }
+
     suspend fun clearConnectedAccount() {
         context.dataStore.edit { prefs ->
             prefs.remove(CONNECTED_EMAIL)
@@ -130,6 +141,8 @@ class StreamPreferences(private val context: Context) {
             prefs.remove(YOUTUBE_CHANNEL_TITLE)
             prefs.remove(YOUTUBE_CHANNEL_HANDLE)
             prefs.remove(YOUTUBE_SUBSCRIBER_COUNT)
+            prefs.remove(YOUTUBE_BROADCAST_ID)
+            prefs.remove(YOUTUBE_WATCH_URL)
         }
     }
 }

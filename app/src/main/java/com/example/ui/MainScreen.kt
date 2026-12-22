@@ -77,6 +77,7 @@ fun MainScreen(viewModel: MainViewModel) {
     val youtubeChannelTitle by viewModel.youtubeChannelTitle.collectAsStateWithLifecycle()
     val youtubeChannelHandle by viewModel.youtubeChannelHandle.collectAsStateWithLifecycle()
     val youtubeSubscriberCount by viewModel.youtubeSubscriberCount.collectAsStateWithLifecycle()
+    val youtubeWatchUrl by viewModel.youtubeWatchUrl.collectAsStateWithLifecycle()
     val authLoading by viewModel.authLoading.collectAsStateWithLifecycle()
     val authMessage by viewModel.authMessage.collectAsStateWithLifecycle()
 
@@ -127,7 +128,7 @@ fun MainScreen(viewModel: MainViewModel) {
             if (result.resultCode == Activity.RESULT_OK) {
                 viewModel.onYouTubeConsentResult(activity, result.data)
             } else {
-                Toast.makeText(context, "YouTube permission cancelled", Toast.LENGTH_SHORT).show()
+                viewModel.onYouTubeConsentCancelled(activity, result.resultCode, result.data)
             }
         }
     }
@@ -251,7 +252,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                             ).joinToString(" • ")
                                             if (meta.isNotBlank()) "$connectedEmail\n$meta" else connectedEmail
                                         } else {
-                                            "Connect your Gmail ID to link your YouTube channel & fetch your Stream Key"
+                                            "Connect your Gmail ID to link your YouTube channel, create an auto-start live broadcast & sync your Stream Key"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -329,7 +330,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                         .heightIn(min = 48.dp)
                                         .testTag("fetch_stream_key_button")
                                 ) {
-                                    Text("Sync Stream Key")
+                                    Text("Sync / Create Live")
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.disconnectGoogleAccount() },
@@ -345,6 +346,35 @@ fun MainScreen(viewModel: MainViewModel) {
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Unlink")
+                                }
+                            }
+                            if (youtubeWatchUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        try {
+                                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(youtubeWatchUrl))
+                                            context.startActivity(intent)
+                                        } catch (e: Exception) {
+                                            Toast.makeText(context, "Could not open YouTube link", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("open_youtube_live_button")
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_live_tv),
+                                        contentDescription = "Open Live on YouTube",
+                                        tint = Color(0xFFFF1744),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Open Live on YouTube",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
