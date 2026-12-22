@@ -1,0 +1,6 @@
+{
+  "name": "LoopStream Pro 24/7",
+  "description": "Continuous playlist MP4 video looping and RTMPS live streaming to YouTube with auto-restart, data cap guard, and self-healing recovery",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
