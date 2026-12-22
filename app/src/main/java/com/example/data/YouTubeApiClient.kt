@@ -41,6 +41,13 @@ data class YouTubeBroadcastInfo(
     val streamKey: String
 )
 
+data class YouTubeBroadcastStatus(
+    val broadcastId: String,
+    val lifeCycleStatus: String,
+    val privacyStatus: String,
+    val concurrentViewers: String
+)
+
 object YouTubeApiClient {
 
     suspend fun fetchGoogleUserInfo(accessToken: String): GoogleUserInfo = withContext(Dispatchers.IO) {
@@ -104,6 +111,46 @@ object YouTubeApiClient {
         null
     }
 
+    suspend fun fetchBroadcastStatus(
+        accessToken: String,
+        broadcastId: String
+    ): YouTubeBroadcastStatus = withContext(Dispatchers.IO) {
+        val encId = URLEncoder.encode(broadcastId, "UTF-8")
+        val url = URL("https://www.googleapis.com/youtube/v3/liveBroadcasts?part=status,snippet&id=$encId")
+        val json = performRequest("GET", url, accessToken, null)
+        val items = json.optJSONArray("items")
+            ?: throw IOException("Broadcast not found on YouTube.")
+        if (items.length() == 0) {
+            throw IOException("Broadcast not found on YouTube.")
+        }
+        val item = items.getJSONObject(0)
+        val status = item.optJSONObject("status")
+        val lifeCycle = status?.optString("lifeCycleStatus", "unknown") ?: "unknown"
+        val privacy = status?.optString("privacyStatus", "unknown") ?: "unknown"
+
+        // Fetch concurrent viewers from videos endpoint
+        val viewers = try {
+            val vUrl = URL("https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=$encId")
+            val vJson = performRequest("GET", vUrl, accessToken, null)
+            val vItems = vJson.optJSONArray("items")
+            if (vItems != null && vItems.length() > 0) {
+                vItems.getJSONObject(0)
+                    .optJSONObject("liveStreamingDetails")
+                    ?.optString("concurrentViewers", "0")
+                    ?.ifBlank { "0" } ?: "0"
+            } else "0"
+        } catch (_: Exception) {
+            "0"
+        }
+
+        YouTubeBroadcastStatus(
+            broadcastId = broadcastId,
+            lifeCycleStatus = lifeCycle,
+            privacyStatus = privacy,
+            concurrentViewers = viewers
+        )
+    }
+
     /**
      * Ensures the connected channel has both a reusable RTMPS liveStream and an
      * auto-start public liveBroadcast bound together so streaming immediately goes
@@ -112,13 +159,14 @@ object YouTubeApiClient {
     suspend fun ensureAutoStartLiveBroadcast(
         accessToken: String,
         title: String = "LoopStream Pro 24/7 Live",
-        privacyStatus: String = "public"
+        privacyStatus: String = "public",
+        forceFreshBroadcast: Boolean = false
     ): YouTubeBroadcastInfo = withContext(Dispatchers.IO) {
         // 1. Get existing stream or create a new reusable one
         val stream = fetchReusableLiveStream(accessToken) ?: createReusableLiveStream(accessToken, title)
 
-        // 2. Check for an existing active/live or upcoming broadcast
-        val existing = findOpenBroadcast(accessToken)
+        // 2. Check for a healthy existing active/live or auto-start upcoming broadcast
+        val existing = if (forceFreshBroadcast) null else findOpenBroadcast(accessToken)
         val broadcastId: String
         val finalTitle: String
         val lifeCycle: String
@@ -200,20 +248,28 @@ object YouTubeApiClient {
 
     private fun findOpenBroadcast(accessToken: String): OpenBroadcast? {
         for (status in listOf("active", "upcoming")) {
-            val url = URL("https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails&broadcastStatus=$status&maxResults=5")
+            val url = URL("https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails&broadcastStatus=$status&maxResults=10")
             val json = try {
                 performRequest("GET", url, accessToken, null)
             } catch (_: Exception) {
                 continue
             }
             val items = json.optJSONArray("items") ?: continue
-            if (items.length() > 0) {
-                val item = items.getJSONObject(0)
+            for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
                 val id = item.optString("id", "")
                 val title = item.optJSONObject("snippet")?.optString("title", "Live Broadcast") ?: "Live Broadcast"
                 val lifeCycle = item.optJSONObject("status")?.optString("lifeCycleStatus", status) ?: status
-                val boundStreamId = item.optJSONObject("contentDetails")?.optString("boundStreamId", "") ?: ""
-                if (id.isNotBlank()) return OpenBroadcast(id, title, lifeCycle, boundStreamId)
+                val contentDetails = item.optJSONObject("contentDetails")
+                val boundStreamId = contentDetails?.optString("boundStreamId", "") ?: ""
+                val autoStartEnabled = contentDetails?.optBoolean("enableAutoStart", false) ?: false
+
+                // Never reuse completed, revoked, or non-auto-start upcoming broadcasts
+                val isHealthyActive = status == "active" && (lifeCycle == "live" || lifeCycle == "testing" || lifeCycle == "liveStarting")
+                val isHealthyUpcoming = status == "upcoming" && autoStartEnabled && (lifeCycle == "ready" || lifeCycle == "created")
+                if (id.isNotBlank() && (isHealthyActive || isHealthyUpcoming)) {
+                    return OpenBroadcast(id, title, lifeCycle, boundStreamId)
+                }
             }
         }
         return null
@@ -241,6 +297,8 @@ object YouTubeApiClient {
             put("contentDetails", JSONObject().apply {
                 put("enableAutoStart", true)
                 put("enableAutoStop", false)
+                put("enableDvr", true)
+                put("recordFromStart", true)
                 put("latencyPreference", "normal")
                 put("monitorStream", JSONObject().apply {
                     put("enableMonitorStream", false)

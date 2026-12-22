@@ -6,22 +6,53 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.GuardianAutoAction
+import com.example.ai.GuardianChatMessage
+import com.example.ai.GuardianDiagnosis
+import com.example.ai.StreamGuardianAi
 import com.example.data.GoogleYouTubeAuthHelper
 import com.example.data.StreamPreferences
 import com.example.data.YouTubeApiClient
 import com.example.data.YouTubeAuthOutcome
-import com.google.android.gms.auth.api.identity.Identity
 import com.example.service.StreamEngineState
 import com.example.service.StreamState
 import com.example.service.StreamingForegroundService
+import com.example.service.VideoInspector
+import com.example.service.VideoMeta
+import com.google.android.gms.auth.api.identity.Identity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class PlaylistItem(val uri: String, val name: String)
+private const val VM_TAG = "MainViewModel"
+private const val AUTO_DIAGNOSIS_COOLDOWN_MS = 60_000L
+private const val AUTO_RESTART_COOLDOWN_MS = 30_000L
+
+sealed interface AiDiagnosisUiState {
+    data object Idle : AiDiagnosisUiState
+    data object Loading : AiDiagnosisUiState
+    data class Success(val diagnosis: GuardianDiagnosis) : AiDiagnosisUiState
+    data class Error(val message: String) : AiDiagnosisUiState
+}
+
+sealed interface AiChatUiState {
+    data object Idle : AiChatUiState
+    data object Loading : AiChatUiState
+    data class Streaming(val text: String) : AiChatUiState
+    data class Error(val message: String) : AiChatUiState
+}
+
+data class PlaylistItem(
+    val uri: String,
+    val name: String,
+    val meta: VideoMeta = VideoMeta()
+)
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -33,10 +64,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _streamKey = MutableStateFlow("")
     val streamKey: StateFlow<String> = _streamKey.asStateFlow()
 
+    private val _broadcastTitle = MutableStateFlow("LoopStream Pro 24/7 Live")
+    val broadcastTitle: StateFlow<String> = _broadcastTitle.asStateFlow()
+
+    private val _broadcastPrivacy = MutableStateFlow("public")
+    val broadcastPrivacy: StateFlow<String> = _broadcastPrivacy.asStateFlow()
+
     val quality: StateFlow<String> = prefs.qualityFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "480p Quiz / Data Saver (700 kbps, 24 fps)")
     val infiniteLoop: StateFlow<Boolean> = prefs.infiniteLoopFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
     val shuffle: StateFlow<Boolean> = prefs.shuffleFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val autoRestart8h: StateFlow<Boolean> = prefs.autoRestart8hFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+    val thermalGuardEnabled: StateFlow<Boolean> = prefs.thermalGuardEnabledFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
     val dataCapEnabled: StateFlow<Boolean> = prefs.dataCapEnabledFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
     val dataCapLimitGb: StateFlow<Float> = prefs.dataCapLimitGbFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 270.0f)
     val dailyDataUsedBytes: StateFlow<Long> = prefs.dailyDataUsedBytesFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
@@ -55,12 +93,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val youtubeSubscriberCount: StateFlow<String> = prefs.youtubeSubscriberCountFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
     val youtubeBroadcastId: StateFlow<String> = prefs.youtubeBroadcastIdFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
     val youtubeWatchUrl: StateFlow<String> = prefs.youtubeWatchUrlFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val aiAutoHealEnabled: StateFlow<Boolean> = prefs.aiAutoHealFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    private val _aiDiagnosisState = MutableStateFlow<AiDiagnosisUiState>(AiDiagnosisUiState.Idle)
+    val aiDiagnosisState: StateFlow<AiDiagnosisUiState> = _aiDiagnosisState.asStateFlow()
+
+    private val _aiChatMessages = MutableStateFlow<List<GuardianChatMessage>>(emptyList())
+    val aiChatMessages: StateFlow<List<GuardianChatMessage>> = _aiChatMessages.asStateFlow()
+
+    private val _aiChatState = MutableStateFlow<AiChatUiState>(AiChatUiState.Idle)
+    val aiChatState: StateFlow<AiChatUiState> = _aiChatState.asStateFlow()
+
+    private val _lastAutoFixApplied = MutableStateFlow<String?>(null)
+    val lastAutoFixApplied: StateFlow<String?> = _lastAutoFixApplied.asStateFlow()
+
+    private var lastAutoDiagnosisMs = 0L
+    private var lastAutoRestartMs = 0L
+    private var lastObservedReconnectBucket = 0
 
     private val _authLoading = MutableStateFlow(false)
     val authLoading: StateFlow<Boolean> = _authLoading.asStateFlow()
 
     private val _authMessage = MutableStateFlow<String?>(null)
     val authMessage: StateFlow<String?> = _authMessage.asStateFlow()
+
+    private val _youtubeLiveStatus = MutableStateFlow("")
+    val youtubeLiveStatus: StateFlow<String> = _youtubeLiveStatus.asStateFlow()
+
+    private val _youtubeConcurrentViewers = MutableStateFlow("0")
+    val youtubeConcurrentViewers: StateFlow<String> = _youtubeConcurrentViewers.asStateFlow()
+
+    private val _youtubeStatusChecking = MutableStateFlow(false)
+    val youtubeStatusChecking: StateFlow<Boolean> = _youtubeStatusChecking.asStateFlow()
 
     private var startingStream = false
 
@@ -74,6 +138,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val currentVideoName: StateFlow<String> = StreamEngineState.currentVideoName
     val reconnectCount: StateFlow<Int> = StreamEngineState.reconnectCount
     val sessionBytes: StateFlow<Long> = StreamEngineState.sessionBytes
+    val currentBitrateKbps: StateFlow<Int> = StreamEngineState.currentBitrateKbps
+    val bitrateHistory: StateFlow<List<Float>> = StreamEngineState.bitrateHistory
+    val videoFramesSent: StateFlow<Long> = StreamEngineState.videoFramesSent
+    val audioFramesSent: StateFlow<Long> = StreamEngineState.audioFramesSent
+    val streamResolution: StateFlow<String> = StreamEngineState.streamResolution
+    val streamFps: StateFlow<Int> = StreamEngineState.streamFps
     val batteryTemp: StateFlow<Float> = StreamEngineState.batteryTemp
     val batteryPct: StateFlow<Int> = StreamEngineState.batteryPct
     val logs: StateFlow<List<String>> = StreamEngineState.logs
@@ -82,43 +152,118 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _serverUrl.value = prefs.serverUrlFlow.first()
             _streamKey.value = prefs.streamKeyFlow.first()
+            _broadcastTitle.value = prefs.broadcastTitleFlow.first()
+            _broadcastPrivacy.value = prefs.broadcastPrivacyFlow.first()
+
             val uris = prefs.playlistUrisFlow.first()
             val names = prefs.playlistNamesFlow.first()
+            val metas = prefs.playlistMetaFlow.first()
             val items = mutableListOf<PlaylistItem>()
             for (i in uris.indices) {
                 if (i < names.size) {
-                    items.add(PlaylistItem(uris[i], names[i]))
+                    val meta = if (i < metas.size) VideoMeta.decode(metas[i]) else VideoMeta()
+                    items.add(PlaylistItem(uris[i], names[i], meta))
                 }
             }
             _playlistItems.value = items
+
+            // Inspect any saved items missing metadata
+            items.forEachIndexed { idx, item ->
+                if (!item.meta.inspected) {
+                    launch { inspectAndUpdateItem(idx, item.uri) }
+                }
+            }
         }
+
+        // Auto-Heal observer: trigger AI scan on fatal ERROR or every 3rd reconnect (cooldown-guarded)
+        viewModelScope.launch {
+            StreamEngineState.state.collect { st ->
+                if (st == StreamState.ERROR && aiAutoHealEnabled.value) {
+                    maybeTriggerAutoHeal("Stream entered ERROR state")
+                }
+            }
+        }
+        viewModelScope.launch {
+            StreamEngineState.reconnectCount.collect { count ->
+                val bucket = count / 3
+                if (count >= 3 && bucket > lastObservedReconnectBucket && aiAutoHealEnabled.value) {
+                    lastObservedReconnectBucket = bucket
+                    maybeTriggerAutoHeal("Stream reconnected $count times")
+                } else if (count == 0) {
+                    lastObservedReconnectBucket = 0
+                }
+            }
+        }
+    }
+
+    private fun maybeTriggerAutoHeal(reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoDiagnosisMs < AUTO_DIAGNOSIS_COOLDOWN_MS) return
+        if (_aiDiagnosisState.value is AiDiagnosisUiState.Loading) return
+        lastAutoDiagnosisMs = now
+        StreamEngineState.addLog("AI Guardian triggered auto-scan: $reason")
+        runAiDiagnosis(applyAutoFix = true)
     }
 
     fun updateServerUrl(url: String) {
         _serverUrl.value = url
         viewModelScope.launch { prefs.saveServerUrl(url) }
     }
+
     fun updateStreamKey(key: String) {
         _streamKey.value = key
         viewModelScope.launch { prefs.saveStreamKey(key) }
     }
+
+    fun updateBroadcastTitle(title: String) {
+        _broadcastTitle.value = title
+        viewModelScope.launch { prefs.saveBroadcastSettings(title.ifBlank { "LoopStream Pro 24/7 Live" }, _broadcastPrivacy.value) }
+    }
+
+    fun updateBroadcastPrivacy(privacy: String) {
+        _broadcastPrivacy.value = privacy
+        viewModelScope.launch { prefs.saveBroadcastSettings(_broadcastTitle.value.ifBlank { "LoopStream Pro 24/7 Live" }, privacy) }
+    }
+
     fun updateQuality(q: String) { viewModelScope.launch { prefs.saveQuality(q) } }
     fun updateInfiniteLoop(enabled: Boolean) { viewModelScope.launch { prefs.saveInfiniteLoop(enabled) } }
     fun updateShuffle(enabled: Boolean) { viewModelScope.launch { prefs.saveShuffle(enabled) } }
     fun updateAutoRestart8h(enabled: Boolean) { viewModelScope.launch { prefs.saveAutoRestart8h(enabled) } }
+    fun updateThermalGuardEnabled(enabled: Boolean) { viewModelScope.launch { prefs.saveThermalGuardEnabled(enabled) } }
     fun updateDataCapEnabled(enabled: Boolean) { viewModelScope.launch { prefs.saveDataCapEnabled(enabled) } }
+    fun updateAiAutoHealEnabled(enabled: Boolean) { viewModelScope.launch { prefs.saveAiAutoHealEnabled(enabled) } }
+
     fun updateDataCapLimitGb(limit: Float) {
         if (limit > 0f) {
             viewModelScope.launch { prefs.saveDataCapLimitGb(limit) }
         }
     }
-    
+
+    fun resetDailyCounter() {
+        viewModelScope.launch {
+            prefs.resetDailyData()
+            StreamEngineState.addLog("Daily data usage counter reset to zero.")
+        }
+    }
+
+    fun resetMonthlyCounter() {
+        viewModelScope.launch {
+            prefs.resetMonthlyData()
+            StreamEngineState.addLog("Monthly data usage counter reset to zero.")
+        }
+    }
+
     fun resetCounters() {
         viewModelScope.launch {
             prefs.resetDailyData()
             prefs.resetMonthlyData()
-            StreamEngineState.addLog("Data usage counters reset to zero.")
+            StreamEngineState.addLog("Daily & monthly data counters reset to zero.")
         }
+    }
+
+    fun clearLogs() {
+        StreamEngineState.clearLogs()
+        StreamEngineState.addLog("Console cleared.")
     }
 
     fun updateQuietHours(enabled: Boolean, startH: Int, startM: Int, endH: Int, endM: Int) {
@@ -129,14 +274,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val context = getApplication<Application>()
             val currentList = _playlistItems.value.toMutableList()
+            val addedPairs = mutableListOf<Pair<Int, String>>()
             for (uri in newUris) {
                 try {
                     context.contentResolver.takePersistableUriPermission(
                         uri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-                } catch (e: Exception) {
-                    // Ignore
+                } catch (_: Exception) {
                 }
                 var name = uri.lastPathSegment ?: "Video"
                 try {
@@ -146,12 +291,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             name = cursor.getString(nameIndex)
                         }
                     }
-                } catch (e: Exception) {
-                    // Ignore
+                } catch (_: Exception) {
                 }
+                val newIdx = currentList.size
                 currentList.add(PlaylistItem(uri.toString(), name))
+                addedPairs.add(newIdx to uri.toString())
             }
             _playlistItems.value = currentList
+            saveCurrentPlaylist()
+            addedPairs.forEach { (idx, uriStr) ->
+                launch { inspectAndUpdateItem(idx, uriStr) }
+            }
+        }
+    }
+
+    private suspend fun inspectAndUpdateItem(index: Int, uriString: String) {
+        val meta = VideoInspector.inspect(getApplication(), uriString)
+        val current = _playlistItems.value.toMutableList()
+        if (index in current.indices && current[index].uri == uriString) {
+            current[index] = current[index].copy(meta = meta)
+            _playlistItems.value = current
             saveCurrentPlaylist()
         }
     }
@@ -167,15 +326,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun moveVideoUp(index: Int) {
+        viewModelScope.launch {
+            val currentList = _playlistItems.value.toMutableList()
+            if (index > 0 && index < currentList.size) {
+                val item = currentList.removeAt(index)
+                currentList.add(index - 1, item)
+                _playlistItems.value = currentList
+                saveCurrentPlaylist()
+            }
+        }
+    }
+
+    fun moveVideoDown(index: Int) {
+        viewModelScope.launch {
+            val currentList = _playlistItems.value.toMutableList()
+            if (index >= 0 && index < currentList.size - 1) {
+                val item = currentList.removeAt(index)
+                currentList.add(index + 1, item)
+                _playlistItems.value = currentList
+                saveCurrentPlaylist()
+            }
+        }
+    }
+
+    fun clearPlaylist() {
+        viewModelScope.launch {
+            _playlistItems.value = emptyList()
+            saveCurrentPlaylist()
+            StreamEngineState.addLog("Playlist cleared.")
+        }
+    }
+
     private suspend fun saveCurrentPlaylist() {
-        val uris = _playlistItems.value.map { it.uri }
-        val names = _playlistItems.value.map { it.name }
-        prefs.savePlaylist(uris, names)
+        val items = _playlistItems.value
+        prefs.savePlaylist(
+            uris = items.map { it.uri },
+            names = items.map { it.name },
+            metas = items.map { it.meta.encode() }
+        )
     }
 
     fun testConnection() {
         viewModelScope.launch {
             val endpoint = com.example.service.RtmpPublisher.parseEndpoint(serverUrl.value, streamKey.value)
+            val startMs = System.currentTimeMillis()
             StreamEngineState.addLog("Testing ${if (endpoint.useTls) "RTMPS" else "RTMP"} endpoint ${endpoint.host}:${endpoint.port}...")
             val result = withContext(Dispatchers.IO) {
                 try {
@@ -202,12 +397,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     e.message ?: e::class.java.simpleName
                 }
             }
+            val rttMs = System.currentTimeMillis() - startMs
             if (result == null) {
-                StreamEngineState.addLog("Connection test SUCCESS: ${endpoint.host}:${endpoint.port} is reachable.")
+                StreamEngineState.addLog("Connection test SUCCESS: ${endpoint.host}:${endpoint.port} reachable (${rttMs} ms).")
             } else {
                 StreamEngineState.addLog("Connection test FAILED: $result")
             }
         }
+    }
+
+    fun skipNextVideo() {
+        val context = getApplication<Application>()
+        val intent = Intent(context, StreamingForegroundService::class.java).apply {
+            action = StreamingForegroundService.ACTION_SKIP_NEXT
+        }
+        context.startService(intent)
     }
 
     fun startStream() {
@@ -229,13 +433,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (silentToken != null) {
                         StreamEngineState.addLog("Preparing auto-start YouTube Live broadcast...")
                         try {
-                            val broadcast = YouTubeApiClient.ensureAutoStartLiveBroadcast(silentToken)
+                            val title = _broadcastTitle.value.ifBlank { "LoopStream Pro 24/7 Live" }
+                            val privacy = _broadcastPrivacy.value.ifBlank { "public" }
+                            val broadcast = YouTubeApiClient.ensureAutoStartLiveBroadcast(silentToken, title, privacy)
                             prefs.saveBroadcastInfo(broadcast.broadcastId, broadcast.watchUrl)
                             _serverUrl.value = broadcast.ingestionAddress
                             _streamKey.value = broadcast.streamKey
+                            _youtubeLiveStatus.value = broadcast.lifeCycleStatus
                             prefs.saveServerUrl(broadcast.ingestionAddress)
                             prefs.saveStreamKey(broadcast.streamKey)
-                            StreamEngineState.addLog("YouTube Live READY (${broadcast.lifeCycleStatus}): ${broadcast.watchUrl}")
+                            StreamEngineState.addLog("YouTube Live READY (${broadcast.lifeCycleStatus}, $privacy): ${broadcast.watchUrl}")
                         } catch (e: Exception) {
                             StreamEngineState.addLog("Auto-broadcast check skipped: ${e.message}")
                         }
@@ -272,6 +479,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             putExtra(StreamingForegroundService.EXTRA_QUIET_START_M, quietStartMinute.value)
             putExtra(StreamingForegroundService.EXTRA_QUIET_END_H, quietEndHour.value)
             putExtra(StreamingForegroundService.EXTRA_QUIET_END_M, quietEndMinute.value)
+            putExtra(StreamingForegroundService.EXTRA_THERMAL_GUARD, thermalGuardEnabled.value)
             putStringArrayListExtra(StreamingForegroundService.EXTRA_URIS, ArrayList(uris))
             putStringArrayListExtra(StreamingForegroundService.EXTRA_NAMES, ArrayList(names))
         }
@@ -330,7 +538,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 StreamEngineState.addLog("Syncing YouTube channel & auto-start Live broadcast...")
                 when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
                     is YouTubeAuthOutcome.Authorized -> {
-                        syncChannelAndStreamKey(auth.accessToken)
+                        syncChannelAndStreamKey(auth.accessToken, forceFreshBroadcast = false)
                     }
                     is YouTubeAuthOutcome.NeedsConsent -> {
                         _authLoading.value = false
@@ -342,6 +550,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _authMessage.value = msg
                 _authLoading.value = false
                 StreamEngineState.addLog("YouTube sync failed: $msg")
+            }
+        }
+    }
+
+    fun createFreshYouTubeBroadcast(
+        activity: Activity,
+        onNeedsConsent: (PendingIntent) -> Unit
+    ) {
+        if (_authLoading.value) return
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            try {
+                StreamEngineState.addLog("Creating a fresh auto-start YouTube Live broadcast...")
+                when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
+                    is YouTubeAuthOutcome.Authorized -> {
+                        syncChannelAndStreamKey(auth.accessToken, forceFreshBroadcast = true)
+                    }
+                    is YouTubeAuthOutcome.NeedsConsent -> {
+                        _authLoading.value = false
+                        onNeedsConsent(auth.pendingIntent)
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Failed to create fresh YouTube broadcast."
+                _authMessage.value = msg
+                _authLoading.value = false
+                StreamEngineState.addLog("Fresh broadcast failed: $msg")
+            }
+        }
+    }
+
+    fun checkYouTubeBroadcastStatus(
+        activity: Activity,
+        onNeedsConsent: (PendingIntent) -> Unit
+    ) {
+        val broadcastId = youtubeBroadcastId.value
+        if (broadcastId.isBlank() || _youtubeStatusChecking.value) return
+        viewModelScope.launch {
+            _youtubeStatusChecking.value = true
+            try {
+                when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
+                    is YouTubeAuthOutcome.Authorized -> {
+                        val status = YouTubeApiClient.fetchBroadcastStatus(auth.accessToken, broadcastId)
+                        _youtubeLiveStatus.value = status.lifeCycleStatus
+                        _youtubeConcurrentViewers.value = status.concurrentViewers
+                        _authMessage.value = "YouTube status: ${status.lifeCycleStatus.uppercase()} (${status.privacyStatus}) • ${status.concurrentViewers} watching"
+                        StreamEngineState.addLog("YouTube check: ${status.lifeCycleStatus} | viewers: ${status.concurrentViewers}")
+                    }
+                    is YouTubeAuthOutcome.NeedsConsent -> {
+                        onNeedsConsent(auth.pendingIntent)
+                    }
+                }
+            } catch (e: Exception) {
+                StreamEngineState.addLog("Status check failed: ${e.message}")
+            } finally {
+                _youtubeStatusChecking.value = false
             }
         }
     }
@@ -378,7 +643,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         StreamEngineState.addLog("Google/YouTube consent cancelled: $detail")
     }
 
-    private suspend fun syncChannelAndStreamKey(accessToken: String) {
+    private suspend fun syncChannelAndStreamKey(
+        accessToken: String,
+        forceFreshBroadcast: Boolean = false
+    ) {
         try {
             val userInfo = try {
                 YouTubeApiClient.fetchGoogleUserInfo(accessToken)
@@ -401,8 +669,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             StreamEngineState.addLog("Connected $email -> YouTube: ${channel.title} (${channel.customUrl.ifBlank { channel.channelId }})")
 
+            val title = _broadcastTitle.value.ifBlank { "LoopStream Pro 24/7 Live" }
+            val privacy = _broadcastPrivacy.value.ifBlank { "public" }
             val broadcast = try {
-                YouTubeApiClient.ensureAutoStartLiveBroadcast(accessToken)
+                YouTubeApiClient.ensureAutoStartLiveBroadcast(
+                    accessToken = accessToken,
+                    title = title,
+                    privacyStatus = privacy,
+                    forceFreshBroadcast = forceFreshBroadcast
+                )
             } catch (e: Exception) {
                 StreamEngineState.addLog("Auto-start broadcast failed (${e.message}). Trying existing stream key...")
                 null
@@ -412,9 +687,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefs.saveBroadcastInfo(broadcast.broadcastId, broadcast.watchUrl)
                 _serverUrl.value = broadcast.ingestionAddress
                 _streamKey.value = broadcast.streamKey
+                _youtubeLiveStatus.value = broadcast.lifeCycleStatus
                 prefs.saveServerUrl(broadcast.ingestionAddress)
                 prefs.saveStreamKey(broadcast.streamKey)
-                _authMessage.value = "Live broadcast READY (PUBLIC, auto-start)! Tap Start Live Stream — it will go LIVE on YouTube automatically."
+                _authMessage.value = "Live broadcast READY (${privacy.uppercase()}, auto-start)! Tap Start Live Stream — it will go LIVE on YouTube automatically."
                 StreamEngineState.addLog("Auto-start YouTube Live bound: ${broadcast.title} (${broadcast.lifeCycleStatus})")
                 StreamEngineState.addLog("Watch URL: ${broadcast.watchUrl}")
             } else {
@@ -445,10 +721,200 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun buildTelemetrySnapshot(): String {
+        val playlistSummary = if (_playlistItems.value.isEmpty()) {
+            "empty (0 videos)"
+        } else {
+            val h264Count = _playlistItems.value.count { it.meta.inspected && it.meta.isH264 }
+            val unsupportedCount = _playlistItems.value.count { it.meta.inspected && !it.meta.isH264 }
+            val aacCount = _playlistItems.value.count { it.meta.inspected && it.meta.hasAacAudio }
+            val details = _playlistItems.value.take(6).joinToString("; ") { item ->
+                "${item.name} [${item.meta.summaryText()}]"
+            }
+            "${_playlistItems.value.size} videos (H264=$h264Count, unsupported=$unsupportedCount, AAC=$aacCount) :: $details"
+        }
+        val recentLogs = logs.value.takeLast(35).joinToString("\n")
+        return """
+            streamState: ${streamState.value.name}
+            currentBitrateKbps: ${currentBitrateKbps.value}
+            streamResolution: ${streamResolution.value.ifBlank { "unknown" }}
+            streamFps: ${streamFps.value}
+            videoFramesSent: ${videoFramesSent.value}
+            audioFramesSent: ${audioFramesSent.value}
+            reconnectCount: ${reconnectCount.value}
+            loopCount: ${loopCount.value}
+            elapsedSeconds: ${elapsedSeconds.value}
+            currentVideo: ${currentVideoName.value.ifBlank { "none" }}
+            batteryTempC: ${batteryTemp.value}
+            batteryPct: ${batteryPct.value}
+            qualityPreset: ${quality.value}
+            serverUrl: ${_serverUrl.value}
+            hasStreamKey: ${_streamKey.value.isNotBlank()}
+            googleAccountConnected: ${connectedEmail.value.isNotBlank()}
+            youtubeLiveStatus: ${youtubeLiveStatus.value.ifBlank { "unknown" }}
+            youtubeConcurrentViewers: ${youtubeConcurrentViewers.value}
+            youtubeWatchUrl: ${youtubeWatchUrl.value.ifBlank { "none" }}
+            broadcastPrivacy: ${_broadcastPrivacy.value}
+            playlist: $playlistSummary
+            recentLogs:
+            ${recentLogs.ifBlank { "(no logs yet)" }}
+        """.trimIndent()
+    }
+
+    fun runAiDiagnosis(applyAutoFix: Boolean = aiAutoHealEnabled.value) {
+        if (_aiDiagnosisState.value is AiDiagnosisUiState.Loading) return
+        viewModelScope.launch {
+            _aiDiagnosisState.value = AiDiagnosisUiState.Loading
+            try {
+                val snapshot = buildTelemetrySnapshot()
+                val diagnosis = StreamGuardianAi.diagnoseStream(snapshot)
+                _aiDiagnosisState.value = AiDiagnosisUiState.Success(diagnosis)
+                StreamEngineState.addLog("AI Diagnosis [${diagnosis.severity}]: ${diagnosis.summary}")
+                if (applyAutoFix && diagnosis.autoAction != GuardianAutoAction.NONE) {
+                    applyGuardianAction(diagnosis.autoAction)
+                }
+            } catch (e: TimeoutCancellationException) {
+                val msg = "AI scan timed out. Internet connection check karke dobara try karo."
+                Log.e(VM_TAG, "AI diagnosis timed out", e)
+                _aiDiagnosisState.value = AiDiagnosisUiState.Error(msg)
+                StreamEngineState.addLog("AI Guardian timeout: ${e.message}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "AI diagnosis failed."
+                Log.e(VM_TAG, "AI diagnosis error", e)
+                _aiDiagnosisState.value = AiDiagnosisUiState.Error(msg)
+                StreamEngineState.addLog("AI Guardian error: $msg")
+            }
+        }
+    }
+
+    fun applyGuardianAction(action: GuardianAutoAction) {
+        val context = getApplication<Application>()
+        when (action) {
+            GuardianAutoAction.NONE -> Unit
+            GuardianAutoAction.TEST_RTMPS -> {
+                _lastAutoFixApplied.value = "Ran RTMPS connection test"
+                StreamEngineState.addLog("AI Auto-Fix: Testing RTMPS endpoint...")
+                testConnection()
+            }
+            GuardianAutoAction.LOWER_QUALITY_DATA_SAVER -> {
+                val preset = "480p Quiz / Data Saver (700 kbps, 24 fps)"
+                updateQuality(preset)
+                _lastAutoFixApplied.value = "Switched preset to 480p Data Saver"
+                StreamEngineState.addLog("AI Auto-Fix: Lowered preset to 480p Data Saver (700 kbps, 24 fps).")
+            }
+            GuardianAutoAction.SKIP_VIDEO -> {
+                _lastAutoFixApplied.value = "Skipped to next video"
+                StreamEngineState.addLog("AI Auto-Fix: Skipping current video...")
+                skipNextVideo()
+            }
+            GuardianAutoAction.RESTART_STREAM -> {
+                val now = System.currentTimeMillis()
+                if (now - lastAutoRestartMs < AUTO_RESTART_COOLDOWN_MS) {
+                    StreamEngineState.addLog("AI Auto-Fix: Restart skipped (30s cooldown active).")
+                    return
+                }
+                if (_playlistItems.value.isEmpty() || _streamKey.value.isBlank()) {
+                    _lastAutoFixApplied.value = "Cannot restart: add video & stream key first"
+                    StreamEngineState.addLog("AI Auto-Fix: Restart skipped (playlist or stream key missing).")
+                    return
+                }
+                lastAutoRestartMs = now
+                _lastAutoFixApplied.value = "Restarted live stream"
+                StreamEngineState.addLog("AI Auto-Fix: Restarting live stream...")
+                startStream()
+            }
+            GuardianAutoAction.REFRESH_BROADCAST -> {
+                viewModelScope.launch {
+                    try {
+                        val silentToken = GoogleYouTubeAuthHelper.tryGetSilentAccessToken(context)
+                        if (silentToken == null) {
+                            _lastAutoFixApplied.value = "Tap Sync / Fresh Live in Studio (sign-in needed)"
+                            StreamEngineState.addLog("AI Auto-Fix: Silent Google token unavailable. Tap Sync / Create Live in Studio.")
+                            return@launch
+                        }
+                        val title = _broadcastTitle.value.ifBlank { "LoopStream Pro 24/7 Live" }
+                        val privacy = _broadcastPrivacy.value.ifBlank { "public" }
+                        val broadcast = YouTubeApiClient.ensureAutoStartLiveBroadcast(
+                            accessToken = silentToken,
+                            title = title,
+                            privacyStatus = privacy,
+                            forceFreshBroadcast = true
+                        )
+                        prefs.saveBroadcastInfo(broadcast.broadcastId, broadcast.watchUrl)
+                        _serverUrl.value = broadcast.ingestionAddress
+                        _streamKey.value = broadcast.streamKey
+                        _youtubeLiveStatus.value = broadcast.lifeCycleStatus
+                        prefs.saveServerUrl(broadcast.ingestionAddress)
+                        prefs.saveStreamKey(broadcast.streamKey)
+                        _lastAutoFixApplied.value = "Created fresh auto-start YouTube broadcast"
+                        StreamEngineState.addLog("AI Auto-Fix: Fresh YouTube broadcast created (${broadcast.watchUrl})")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(VM_TAG, "AI Refresh Broadcast failed", e)
+                        _lastAutoFixApplied.value = "Fresh broadcast failed: ${e.message}"
+                        StreamEngineState.addLog("AI Auto-Fix failed (REFRESH_BROADCAST): ${e.message}")
+                    }
+                }
+            }
+            GuardianAutoAction.CLEAR_LOGS -> {
+                _lastAutoFixApplied.value = "Cleared noisy console logs"
+                clearLogs()
+            }
+        }
+    }
+
+    fun askAiGuardian(question: String) {
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return
+        if (_aiChatState.value is AiChatUiState.Loading || _aiChatState.value is AiChatUiState.Streaming) return
+
+        val historySnapshot = _aiChatMessages.value
+        _aiChatMessages.value = historySnapshot + GuardianChatMessage(isUser = true, text = trimmed)
+        _aiChatState.value = AiChatUiState.Loading
+
+        viewModelScope.launch {
+            try {
+                val reply = StreamGuardianAi.askGuardianStream(
+                    question = trimmed,
+                    telemetrySnapshot = buildTelemetrySnapshot(),
+                    history = historySnapshot,
+                    onPartial = { partial ->
+                        _aiChatState.value = AiChatUiState.Streaming(partial)
+                    }
+                )
+                if (reply.isBlank()) {
+                    _aiChatState.value = AiChatUiState.Error("AI returned an empty response. Please try again.")
+                } else {
+                    _aiChatMessages.value = _aiChatMessages.value + GuardianChatMessage(isUser = false, text = reply)
+                    _aiChatState.value = AiChatUiState.Idle
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(VM_TAG, "AI chat timed out", e)
+                _aiChatState.value = AiChatUiState.Error("Response timed out. Dobara try karo.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "Could not reach AI Stream Guardian."
+                Log.e(VM_TAG, "AI chat failed", e)
+                _aiChatState.value = AiChatUiState.Error(msg)
+            }
+        }
+    }
+
+    fun clearAiChat() {
+        _aiChatMessages.value = emptyList()
+        _aiChatState.value = AiChatUiState.Idle
+    }
+
     fun disconnectGoogleAccount() {
         viewModelScope.launch {
             GoogleYouTubeAuthHelper.clearSession(getApplication())
             prefs.clearConnectedAccount()
+            _youtubeLiveStatus.value = ""
+            _youtubeConcurrentViewers.value = "0"
             _authMessage.value = null
             StreamEngineState.addLog("Disconnected Google/YouTube account.")
         }

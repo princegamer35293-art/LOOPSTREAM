@@ -4,6 +4,7 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.*
@@ -15,6 +16,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.data.StreamPreferences
 import kotlinx.coroutines.*
@@ -26,7 +28,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 
 enum class StreamState {
-    IDLE, CONNECTING, LIVE, RECONNECTING, RESTARTING_8H, PAUSED_DATA_CAP, PAUSED_SCHEDULE, PAUSED_LOW_NETWORK, ERROR
+    IDLE, CONNECTING, LIVE, RECONNECTING, RESTARTING_8H, PAUSED_DATA_CAP, PAUSED_SCHEDULE, PAUSED_THERMAL, PAUSED_LOW_NETWORK, ERROR
 }
 
 object StreamEngineState {
@@ -51,6 +53,24 @@ object StreamEngineState {
     private val _sessionBytes = MutableStateFlow(0L)
     val sessionBytes: StateFlow<Long> = _sessionBytes.asStateFlow()
 
+    private val _currentBitrateKbps = MutableStateFlow(0)
+    val currentBitrateKbps: StateFlow<Int> = _currentBitrateKbps.asStateFlow()
+
+    private val _bitrateHistory = MutableStateFlow<List<Float>>(emptyList())
+    val bitrateHistory: StateFlow<List<Float>> = _bitrateHistory.asStateFlow()
+
+    private val _videoFramesSent = MutableStateFlow(0L)
+    val videoFramesSent: StateFlow<Long> = _videoFramesSent.asStateFlow()
+
+    private val _audioFramesSent = MutableStateFlow(0L)
+    val audioFramesSent: StateFlow<Long> = _audioFramesSent.asStateFlow()
+
+    private val _streamResolution = MutableStateFlow("")
+    val streamResolution: StateFlow<String> = _streamResolution.asStateFlow()
+
+    private val _streamFps = MutableStateFlow(0)
+    val streamFps: StateFlow<Int> = _streamFps.asStateFlow()
+
     private val _batteryTemp = MutableStateFlow(0f)
     val batteryTemp: StateFlow<Float> = _batteryTemp.asStateFlow()
 
@@ -67,17 +87,33 @@ object StreamEngineState {
     fun setCurrentVideo(name: String) { _currentVideoName.value = name }
     fun incrementReconnect() { _reconnectCount.value++ }
     fun addSessionBytes(bytes: Long) { _sessionBytes.value += bytes }
+    fun setBitrateSample(kbps: Int) {
+        _currentBitrateKbps.value = kbps
+        val updated = (_bitrateHistory.value + kbps.toFloat()).takeLast(32)
+        _bitrateHistory.value = updated
+    }
+    fun setFrameCounters(video: Long, audio: Long) {
+        _videoFramesSent.value = video
+        _audioFramesSent.value = audio
+    }
+    fun setStreamMeta(resolution: String, fps: Int) {
+        _streamResolution.value = resolution
+        _streamFps.value = fps
+    }
     fun setBatteryInfo(temp: Float, pct: Int) {
         _batteryTemp.value = temp
         _batteryPct.value = pct
     }
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
 
     fun addLog(msg: String) {
-        val timeStamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        val timeStamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         val formatted = "[$timeStamp] $msg"
         val current = _logs.value.toMutableList()
         current.add(formatted)
-        if (current.size > 150) current.removeAt(0)
+        if (current.size > 200) current.removeAt(0)
         _logs.value = current
         Log.d("LoopStreamPro", formatted)
     }
@@ -89,6 +125,12 @@ object StreamEngineState {
         _restartCountdown.value = 28800L
         _sessionBytes.value = 0L
         _reconnectCount.value = 0
+        _currentBitrateKbps.value = 0
+        _bitrateHistory.value = emptyList()
+        _videoFramesSent.value = 0L
+        _audioFramesSent.value = 0L
+        _streamResolution.value = ""
+        _streamFps.value = 0
     }
 }
 
@@ -102,12 +144,17 @@ class StreamingForegroundService : Service() {
     private var telemetryJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var isNetworkAvailable = true
+    @Volatile private var skipNextRequested = false
+    @Volatile private var thermalPaused = false
+    @Volatile private var userRequestedStop = false
     @Volatile private var lastBytesSentTimestamp = SystemClock.elapsedRealtime()
     @Volatile private var activePublisher: RtmpPublisher? = null
+    @Volatile private var lastWakeLockRenewMs = 0L
 
     companion object {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
+        const val ACTION_SKIP_NEXT = "ACTION_SKIP_NEXT"
         const val EXTRA_URL = "EXTRA_URL"
         const val EXTRA_KEY = "EXTRA_KEY"
         const val EXTRA_QUALITY = "EXTRA_QUALITY"
@@ -121,11 +168,13 @@ class StreamingForegroundService : Service() {
         const val EXTRA_QUIET_START_M = "EXTRA_QUIET_START_M"
         const val EXTRA_QUIET_END_H = "EXTRA_QUIET_END_H"
         const val EXTRA_QUIET_END_M = "EXTRA_QUIET_END_M"
+        const val EXTRA_THERMAL_GUARD = "EXTRA_THERMAL_GUARD"
         const val EXTRA_URIS = "EXTRA_URIS"
         const val EXTRA_NAMES = "EXTRA_NAMES"
 
         const val NOTIFICATION_ID = 2002
         const val THERMAL_NOTIFICATION_ID = 2003
+        const val ALERT_NOTIFICATION_ID = 2004
         const val CHANNEL_ID = "LoopStreamProChannel"
         const val DEFAULT_YOUTUBE_RTMPS = "rtmps://a.rtmps.youtube.com/live2"
     }
@@ -139,12 +188,71 @@ class StreamingForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            // System restarted the sticky service after background kill: enter foreground immediately and auto-resume
+            startForegroundSafe(buildNotification("Restoring 24/7 live stream..."))
+            acquireLocks()
+            serviceScope.launch {
+                val prefs = StreamPreferences(applicationContext)
+                val wasStreaming = try { prefs.wasStreamingFlow.first() } catch (_: Exception) { false }
+                if (!wasStreaming) {
+                    releaseLocks()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@launch
+                }
+                val url = prefs.serverUrlFlow.first().ifBlank { DEFAULT_YOUTUBE_RTMPS }
+                val key = prefs.streamKeyFlow.first()
+                val quality = prefs.qualityFlow.first()
+                val infinite = prefs.infiniteLoopFlow.first()
+                val shuffle = prefs.shuffleFlow.first()
+                val auto8h = prefs.autoRestart8hFlow.first()
+                val dataCapEnabled = prefs.dataCapEnabledFlow.first()
+                val dataCapGb = prefs.dataCapLimitGbFlow.first()
+                val quietEnabled = prefs.quietHoursEnabledFlow.first()
+                val quietStartH = prefs.quietStartHourFlow.first()
+                val quietStartM = prefs.quietStartMinuteFlow.first()
+                val quietEndH = prefs.quietEndHourFlow.first()
+                val quietEndM = prefs.quietEndMinuteFlow.first()
+                val thermalGuard = prefs.thermalGuardEnabledFlow.first()
+                val uris = prefs.playlistUrisFlow.first()
+                val names = prefs.playlistNamesFlow.first()
+
+                if (key.isBlank() || uris.isEmpty()) {
+                    prefs.saveWasStreaming(false)
+                    releaseLocks()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@launch
+                }
+
+                StreamEngineState.addLog("System restarted service — auto-resuming live stream...")
+                startStreamingEngine(
+                    url, key, quality, infinite, shuffle, auto8h,
+                    dataCapEnabled, dataCapGb, quietEnabled,
+                    quietStartH, quietStartM, quietEndH, quietEndM,
+                    thermalGuard, uris, names
+                )
+            }
+            return START_STICKY
+        }
+
+        when (intent.action) {
             ACTION_STOP -> {
+                userRequestedStop = true
+                serviceScope.launch {
+                    try { StreamPreferences(applicationContext).saveWasStreaming(false) } catch (_: Exception) {}
+                }
                 stopStreaming()
                 stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_SKIP_NEXT -> {
+                skipNextRequested = true
+                StreamEngineState.addLog("Skipping to next video in playlist...")
             }
             ACTION_START -> {
+                userRequestedStop = false
                 val url = intent.getStringExtra(EXTRA_URL)?.trim().takeUnless { it.isNullOrBlank() } ?: DEFAULT_YOUTUBE_RTMPS
                 val key = intent.getStringExtra(EXTRA_KEY)?.trim() ?: ""
                 val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "480p Quiz / Data Saver (700 kbps, 24 fps)"
@@ -158,43 +266,78 @@ class StreamingForegroundService : Service() {
                 val quietStartM = intent.getIntExtra(EXTRA_QUIET_START_M, 0)
                 val quietEndH = intent.getIntExtra(EXTRA_QUIET_END_H, 7)
                 val quietEndM = intent.getIntExtra(EXTRA_QUIET_END_M, 0)
+                val thermalGuard = intent.getBooleanExtra(EXTRA_THERMAL_GUARD, true)
                 val uris = intent.getStringArrayListExtra(EXTRA_URIS) ?: emptyList()
                 val names = intent.getStringArrayListExtra(EXTRA_NAMES) ?: emptyList()
 
-                startForeground(NOTIFICATION_ID, buildNotification("LoopStream Pro is initializing..."))
+                serviceScope.launch {
+                    try { StreamPreferences(applicationContext).saveWasStreaming(true) } catch (_: Exception) {}
+                }
+                startForegroundSafe(buildNotification("LoopStream Pro is initializing..."))
                 acquireLocks()
                 startStreamingEngine(
                     url, key, quality, infinite, shuffle, auto8h,
                     dataCapEnabled, dataCapGb, quietEnabled,
                     quietStartH, quietStartM, quietEndH, quietEndM,
-                    uris, names
+                    thermalGuard, uris, names
                 )
             }
         }
         return START_STICKY
     }
 
-    private fun acquireLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoopStreamPro::WakeLock")
-        }
-        if (wakeLock?.isHeld != true) {
-            wakeLock?.acquire(12 * 60 * 60 * 1000L)
-        }
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        StreamEngineState.addLog("App swiped from Recents — keeping live stream running in background.")
+        super.onTaskRemoved(rootIntent)
+    }
 
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = wm.createWifiLock(mode, "LoopStreamPro::WifiLock")
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        StreamEngineState.addLog("Android foreground timeout hit (type=$fgsType). Re-posting notice...")
+        postAlertNotification("Stream Interrupted by OS", "Android paused background streaming. Open LoopStream Pro and tap Start.")
+        stopStreaming()
+        stopSelf()
+    }
+
+    private fun startForegroundSafe(notification: Notification) {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
         }
-        if (wifiLock?.isHeld != true) {
-            wifiLock?.acquire()
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoopStreamPro::WakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (wakeLock?.isHeld != true || now - lastWakeLockRenewMs > 4 * 60 * 60 * 1000L) {
+                wakeLock?.acquire(12 * 60 * 60 * 1000L)
+                lastWakeLockRenewMs = now
+            }
+
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "LoopStreamPro::WifiLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                wifiLock?.acquire()
+            }
+        } catch (e: Exception) {
+            StreamEngineState.addLog("Lock notice: ${e.message}")
         }
     }
 
@@ -206,20 +349,38 @@ class StreamingForegroundService : Service() {
         }
     }
 
+    private fun checkActiveInternet(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     private fun registerNetworkCallback() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        isNetworkAvailable = checkActiveInternet()
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 isNetworkAvailable = true
-                StreamEngineState.addLog("Network connection restored.")
+                StreamEngineState.addLog("Network connection active.")
             }
 
             override fun onLost(network: Network) {
-                isNetworkAvailable = false
-                StreamEngineState.addLog("Network connection dropped! Waiting to reconnect...")
+                // Re-check active network so Wi-Fi/Mobile handover does NOT falsely mark device offline
+                val stillOnline = checkActiveInternet()
+                isNetworkAvailable = stillOnline
+                if (!stillOnline) {
+                    StreamEngineState.addLog("Network connection dropped! Waiting to reconnect...")
+                } else {
+                    StreamEngineState.addLog("Previous network interface switched; internet remains active.")
+                }
             }
         }
         try {
@@ -243,18 +404,23 @@ class StreamingForegroundService : Service() {
         quietStartM: Int,
         quietEndH: Int,
         quietEndM: Int,
+        thermalGuard: Boolean,
         uris: List<String>,
         names: List<String>
     ) {
         streamingJob?.cancel()
         telemetryJob?.cancel()
         activePublisher?.close()
+        skipNextRequested = false
+        thermalPaused = false
 
         StreamEngineState.reset()
 
         if (streamKey.isBlank()) {
             StreamEngineState.updateState(StreamState.ERROR)
             StreamEngineState.addLog("ERROR: YouTube Stream Key is empty! Paste your stream key from YouTube Studio and try again.")
+            postAlertNotification("Stream Stopped", "YouTube Stream Key is empty.")
+            serviceScope.launch { try { StreamPreferences(applicationContext).saveWasStreaming(false) } catch (_: Exception) {} }
             releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             return
@@ -263,6 +429,8 @@ class StreamingForegroundService : Service() {
         if (uris.isEmpty()) {
             StreamEngineState.updateState(StreamState.ERROR)
             StreamEngineState.addLog("ERROR: Playlist is empty. Add at least one H.264 MP4 video.")
+            postAlertNotification("Stream Stopped", "Playlist is empty.")
+            serviceScope.launch { try { StreamPreferences(applicationContext).saveWasStreaming(false) } catch (_: Exception) {} }
             releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             return
@@ -291,6 +459,17 @@ class StreamingForegroundService : Service() {
                         StreamEngineState.addLog("THERMAL WARNING: Battery temperature is high (${tempC}°C). Please ventilate device.")
                         postThermalAlertNotification(tempC)
                     }
+                    if (thermalGuard) {
+                        if (!thermalPaused && tempC >= 48.0f) {
+                            thermalPaused = true
+                            StreamEngineState.addLog("THERMAL GUARD: Pausing stream at ${tempC}°C to protect battery.")
+                        } else if (thermalPaused && tempC <= 42.0f) {
+                            thermalPaused = false
+                            StreamEngineState.addLog("THERMAL GUARD: Cooled to ${tempC}°C. Resuming stream!")
+                        }
+                    } else {
+                        thermalPaused = false
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -314,10 +493,21 @@ class StreamingForegroundService : Service() {
                 var lastReportedBytes = 0L
 
                 try {
-                    if (!isNetworkAvailable) {
+                    acquireLocks() // Renew partial wake lock periodically for multi-day 24/7 streams
+                    if (!checkActiveInternet()) {
+                        isNetworkAvailable = false
                         StreamEngineState.updateState(StreamState.RECONNECTING)
                         StreamEngineState.addLog("Network offline. Waiting for internet...")
                         delay(3000)
+                        continue
+                    } else {
+                        isNetworkAvailable = true
+                    }
+
+                    if (thermalPaused) {
+                        StreamEngineState.updateState(StreamState.PAUSED_THERMAL)
+                        updateHighPriorityNotification("Paused: Cooling down (${StreamEngineState.batteryTemp.value}°C)")
+                        delay(10000)
                         continue
                     }
 
@@ -479,12 +669,15 @@ class StreamingForegroundService : Service() {
                                     )
                                     publisher.sendMetadata(metaPayload)
                                     metadataSent = true
+                                    StreamEngineState.setStreamMeta("${width}x${height}", fps.toInt())
                                     val audioLabel = when {
                                         audioTrackIndex >= 0 -> " + AAC"
                                         silentAac != null -> " + Silent AAC"
                                         else -> " (no audio)"
                                     }
                                     StreamEngineState.addLog("LIVE on YouTube! Sending ${width}x${height} @ ${fps.toInt()}fps (H.264$audioLabel)")
+                                } else {
+                                    StreamEngineState.setStreamMeta("${width}x${height}", fps.toInt())
                                 }
 
                                 // Send AVC sequence header if first video or config changed
@@ -516,6 +709,12 @@ class StreamingForegroundService : Service() {
 
                                 var videoDone = false
                                 var audioDone = audioExtractor == null
+                                var needFirstKeyframe = lastAvcConfig == avcConfig
+                                var skippedForKeyframe = 0
+                                var lastBitrateSampleWallMs = SystemClock.elapsedRealtime()
+                                var bytesAtLastBitrateSample = publisher.totalBytesWritten
+                                var totalVideoFrames = StreamEngineState.videoFramesSent.value
+                                var totalAudioFrames = StreamEngineState.audioFramesSent.value
 
                                 while (isActive && (!videoDone || !audioDone)) {
                                     if (!publisher.isConnected) {
@@ -523,6 +722,15 @@ class StreamingForegroundService : Service() {
                                     }
                                     if (!isNetworkAvailable) {
                                         throw IOException("Network connection lost.")
+                                    }
+                                    if (thermalPaused) {
+                                        StreamEngineState.addLog("Pausing active stream for battery cooldown...")
+                                        break
+                                    }
+                                    if (skipNextRequested) {
+                                        skipNextRequested = false
+                                        StreamEngineState.addLog("Skipped $currentName.")
+                                        break
                                     }
 
                                     // Check 8-hour session limit
@@ -577,12 +785,24 @@ class StreamingForegroundService : Service() {
                                             videoDone = true
                                         } else {
                                             val isKey = (videoExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-                                            val tag = FlvPacketizer.buildAvcFrameTag(videoBuffer.array(), size, isKey, 0)
-                                            if (tag != null) {
-                                                publisher.sendVideo(tag, packetTsMs)
-                                                videoFramesSent++
-                                                lastBytesSentTimestamp = SystemClock.elapsedRealtime()
-                                                if (packetTsMs > lastSentTsMs) lastSentTsMs = packetTsMs
+                                            if (needFirstKeyframe && !isKey && skippedForKeyframe < 90) {
+                                                skippedForKeyframe++
+                                            } else {
+                                                if (needFirstKeyframe) {
+                                                    needFirstKeyframe = false
+                                                    if (isKey) {
+                                                        StreamEngineState.addLog("IDR keyframe aligned for YouTube ingest.")
+                                                    } else {
+                                                        StreamEngineState.addLog("Warning: no IDR keyframe found in first 90 frames of $currentName.")
+                                                    }
+                                                }
+                                                val tag = FlvPacketizer.buildAvcFrameTag(videoBuffer.array(), size, isKey, 0)
+                                                if (tag != null) {
+                                                    publisher.sendVideo(tag, packetTsMs)
+                                                    videoFramesSent++
+                                                    lastBytesSentTimestamp = SystemClock.elapsedRealtime()
+                                                    if (packetTsMs > lastSentTsMs) lastSentTsMs = packetTsMs
+                                                }
                                             }
                                             if (!videoExtractor.advance()) {
                                                 videoDone = true
@@ -635,14 +855,29 @@ class StreamingForegroundService : Service() {
                                         val sessSecs = (tickMs - sessionStartWallMs) / 1000L
                                         StreamEngineState.setElapsed(elapsedTotal)
                                         StreamEngineState.setRestartCountdown((maxSessionSeconds - sessSecs).coerceAtLeast(0L))
-                                        updateNotification("Live: Loop #${StreamEngineState.loopCount.value} | $currentName | Data: ${formatBytes(StreamEngineState.sessionBytes.value)}")
+                                        StreamEngineState.setFrameCounters(totalVideoFrames + videoFramesSent, totalAudioFrames + audioFramesSent)
+
+                                        val sampleWindowMs = tickMs - lastBitrateSampleWallMs
+                                        if (sampleWindowMs >= 1000L) {
+                                            val deltaBits = (totalNow - bytesAtLastBitrateSample).coerceAtLeast(0L) * 8L
+                                            val kbps = ((deltaBits.toDouble() / sampleWindowMs.toDouble())).toInt()
+                                            StreamEngineState.setBitrateSample(kbps)
+                                            lastBitrateSampleWallMs = tickMs
+                                            bytesAtLastBitrateSample = totalNow
+                                        }
+                                        // Update notification every 4 seconds to avoid OEM notification rate-limit kills
+                                        if (elapsedTotal % 4L == 0L) {
+                                            updateNotification("Live: ${StreamEngineState.currentBitrateKbps.value} kbps | Loop #${StreamEngineState.loopCount.value} | ${formatBytes(StreamEngineState.sessionBytes.value)}")
+                                        }
                                     }
                                 }
 
+                                StreamEngineState.setFrameCounters(totalVideoFrames + videoFramesSent, totalAudioFrames + audioFramesSent)
                                 globalBaseTsMs = lastSentTsMs + frameStepMs
                                 playableVideosInCycle++
                                 StreamEngineState.addLog("Finished $currentName. Advancing seamlessly...")
 
+                                if (thermalPaused) break
                                 val sessCheckSecs = (SystemClock.elapsedRealtime() - sessionStartWallMs) / 1000L
                                 if (auto8h && sessCheckSecs >= maxSessionSeconds) break
 
@@ -654,9 +889,11 @@ class StreamingForegroundService : Service() {
 
                         if (playableVideosInCycle == 0) {
                             publisher.close()
+                            prefs.saveWasStreaming(false)
                             releaseLocks()
                             StreamEngineState.updateState(StreamState.ERROR)
                             StreamEngineState.addLog("ERROR: No playable H.264 (video/avc) MP4 videos found in playlist!")
+                            postAlertNotification("Stream Stopped", "No compatible H.264 MP4 videos found in playlist.")
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             return@launch
                         }
@@ -672,6 +909,7 @@ class StreamingForegroundService : Service() {
                             StreamEngineState.addLog("Completed playlist loop #$playlistLoopCount. Restarting seamlessly...")
                         } else {
                             StreamEngineState.addLog("Playlist finished (Infinite Loop is off). Stopping stream.")
+                            prefs.saveWasStreaming(false)
                             publisher.close()
                             StreamEngineState.updateState(StreamState.IDLE)
                             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -708,10 +946,11 @@ class StreamingForegroundService : Service() {
                         errMsg.contains("Rejected", ignoreCase = true) ||
                         errMsg.contains("Stream Key is empty", ignoreCase = true)
                     ) {
+                        prefs.saveWasStreaming(false)
                         releaseLocks()
                         StreamEngineState.updateState(StreamState.ERROR)
                         StreamEngineState.addLog("STREAM REJECTED: $errMsg. Check your YouTube Stream Key and Server URL.")
-                        updateHighPriorityNotification("Stream Rejected: Check YouTube Key")
+                        postAlertNotification("Stream Rejected by YouTube", errMsg)
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         return@launch
                     }
@@ -798,6 +1037,9 @@ class StreamingForegroundService : Service() {
         val stopIntent = Intent(this, StreamingForegroundService::class.java).apply { action = ACTION_STOP }
         val stopPi = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
+        val skipIntent = Intent(this, StreamingForegroundService::class.java).apply { action = ACTION_SKIP_NEXT }
+        val skipPi = PendingIntent.getService(this, 1, skipIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
         val mainIntent = Intent(this, MainActivity::class.java)
         val mainPi = PendingIntent.getActivity(this, 0, mainIntent, PendingIntent.FLAG_IMMUTABLE)
 
@@ -807,7 +1049,12 @@ class StreamingForegroundService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_slideshow)
             .setContentIntent(mainPi)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(priority == NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(priority)
+            .addAction(android.R.drawable.ic_media_next, "Next", skipPi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
             .build()
     }
@@ -820,6 +1067,21 @@ class StreamingForegroundService : Service() {
     private fun updateHighPriorityNotification(text: String) {
         val notification = buildNotification(text, NotificationCompat.PRIORITY_HIGH)
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun postAlertNotification(title: String, text: String) {
+        val mainIntent = Intent(this, MainActivity::class.java)
+        val mainPi = PendingIntent.getActivity(this, 2, mainIntent, PendingIntent.FLAG_IMMUTABLE)
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentIntent(mainPi)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java)?.notify(ALERT_NOTIFICATION_ID, notification)
     }
 
     private fun postThermalAlertNotification(tempC: Float) {

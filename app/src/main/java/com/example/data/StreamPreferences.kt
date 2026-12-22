@@ -36,6 +36,12 @@ class StreamPreferences(private val context: Context) {
         val YOUTUBE_SUBSCRIBER_COUNT = stringPreferencesKey("youtube_subscriber_count")
         val YOUTUBE_BROADCAST_ID = stringPreferencesKey("youtube_broadcast_id")
         val YOUTUBE_WATCH_URL = stringPreferencesKey("youtube_watch_url")
+        val BROADCAST_TITLE = stringPreferencesKey("broadcast_title")
+        val BROADCAST_PRIVACY = stringPreferencesKey("broadcast_privacy")
+        val THERMAL_GUARD_ENABLED = booleanPreferencesKey("thermal_guard_enabled")
+        val PLAYLIST_META = stringPreferencesKey("playlist_meta")
+        val WAS_STREAMING = booleanPreferencesKey("was_streaming")
+        val AI_AUTO_HEAL = booleanPreferencesKey("ai_auto_heal")
     }
 
     val serverUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[SERVER_URL] ?: "rtmps://a.rtmps.youtube.com/live2" }
@@ -69,6 +75,15 @@ class StreamPreferences(private val context: Context) {
     val youtubeSubscriberCountFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_SUBSCRIBER_COUNT] ?: "" }
     val youtubeBroadcastIdFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_BROADCAST_ID] ?: "" }
     val youtubeWatchUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_WATCH_URL] ?: "" }
+    val broadcastTitleFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[BROADCAST_TITLE] ?: "LoopStream Pro 24/7 Live" }
+    val broadcastPrivacyFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[BROADCAST_PRIVACY] ?: "public" }
+    val thermalGuardEnabledFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[THERMAL_GUARD_ENABLED] ?: true }
+    val wasStreamingFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[WAS_STREAMING] ?: false }
+    val aiAutoHealFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[AI_AUTO_HEAL] ?: true }
+    val playlistMetaFlow: Flow<List<String>> = context.dataStore.data.map { prefs ->
+        val raw = prefs[PLAYLIST_META] ?: ""
+        if (raw.isBlank()) emptyList() else raw.split("|||")
+    }
 
     suspend fun saveServerUrl(url: String) { context.dataStore.edit { it[SERVER_URL] = url } }
     suspend fun saveStreamKey(key: String) { context.dataStore.edit { it[STREAM_KEY] = key } }
@@ -101,10 +116,30 @@ class StreamPreferences(private val context: Context) {
         }
     }
 
-    suspend fun savePlaylist(uris: List<String>, names: List<String>) {
+    suspend fun saveBroadcastSettings(title: String, privacy: String) {
+        context.dataStore.edit { prefs ->
+            prefs[BROADCAST_TITLE] = title
+            prefs[BROADCAST_PRIVACY] = privacy
+        }
+    }
+
+    suspend fun saveThermalGuardEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[THERMAL_GUARD_ENABLED] = enabled }
+    }
+
+    suspend fun saveWasStreaming(active: Boolean) {
+        context.dataStore.edit { it[WAS_STREAMING] = active }
+    }
+
+    suspend fun saveAiAutoHealEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[AI_AUTO_HEAL] = enabled }
+    }
+
+    suspend fun savePlaylist(uris: List<String>, names: List<String>, metas: List<String> = emptyList()) {
         context.dataStore.edit { prefs ->
             prefs[PLAYLIST_URIS] = uris.joinToString("|||")
             prefs[PLAYLIST_NAMES] = names.joinToString("|||")
+            prefs[PLAYLIST_META] = metas.joinToString("|||")
         }
     }
 

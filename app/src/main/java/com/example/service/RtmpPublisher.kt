@@ -375,15 +375,15 @@ class RtmpPublisher(
     }
 
     suspend fun sendMetadata(payload: ByteArray) {
-        sendChunk(CSID_DATA, 0, MSG_DATA_AMF0, publishStreamId, payload)
+        sendChunk(CSID_DATA, 0L, MSG_DATA_AMF0, publishStreamId, payload)
     }
 
     suspend fun sendVideo(flvTag: ByteArray, timestampMs: Long) {
-        sendChunk(CSID_VIDEO, timestampMs.toInt().coerceAtLeast(0), MSG_VIDEO, publishStreamId, flvTag)
+        sendChunk(CSID_VIDEO, timestampMs.coerceAtLeast(0L), MSG_VIDEO, publishStreamId, flvTag)
     }
 
     suspend fun sendAudio(flvTag: ByteArray, timestampMs: Long) {
-        sendChunk(CSID_AUDIO, timestampMs.toInt().coerceAtLeast(0), MSG_AUDIO, publishStreamId, flvTag)
+        sendChunk(CSID_AUDIO, timestampMs.coerceAtLeast(0L), MSG_AUDIO, publishStreamId, flvTag)
     }
 
     private fun createConnectedSocket(endpoint: RtmpEndpoint): Socket {
@@ -481,7 +481,7 @@ class RtmpPublisher(
 
     private suspend fun sendChunk(
         csid: Int,
-        timestampMs: Int,
+        rawTimestampMs: Long,
         msgTypeId: Int,
         msgStreamId: Int,
         payload: ByteArray
@@ -491,7 +491,9 @@ class RtmpPublisher(
         }
         writeMutex.withLock {
             val out = output ?: throw IOException("RTMP output stream unavailable.")
-            val hasExtendedTs = timestampMs >= 0x00FFFFFF
+            val unsignedTs = rawTimestampMs and 0xFFFFFFFFL
+            val timestampMs = unsignedTs.toInt()
+            val hasExtendedTs = unsignedTs >= 0x00FFFFFFL
             val tsHeader = if (hasExtendedTs) 0x00FFFFFF else timestampMs
 
             // Chunk Basic Header (fmt=0, csid 2..63) + 11-byte Message Header
