@@ -24,12 +24,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.service.StreamState
 import com.example.viewmodel.MainViewModel
 
@@ -88,7 +90,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Default.LiveTv,
+                            painter = painterResource(id = R.drawable.ic_live_tv),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(28.dp)
@@ -107,7 +109,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Icon(
-                            imageVector = Icons.Default.NetworkCheck,
+                            painter = painterResource(id = R.drawable.ic_network_check),
                             contentDescription = "Test Connection",
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -127,7 +129,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Icon(
-                            imageVector = Icons.Default.BatteryChargingFull,
+                            painter = painterResource(id = R.drawable.ic_battery_charging_full),
                             contentDescription = "Disable Battery Optimization",
                             tint = MaterialTheme.colorScheme.secondary
                         )
@@ -391,7 +393,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
                                     Icon(
-                                        imageVector = if (streamKeyVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        painter = painterResource(id = if (streamKeyVisible) R.drawable.ic_visibility_off else R.drawable.ic_visibility),
                                         contentDescription = "Toggle Stream Key"
                                     )
                                 }
@@ -545,10 +547,17 @@ fun MainScreen(viewModel: MainViewModel) {
                     ),
                     shape = RoundedCornerShape(16.dp)
                 ) {
-                    Icon(
-                        imageVector = if (isStreaming) Icons.Default.Stop else Icons.Default.PlayArrow,
-                        contentDescription = null
-                    )
+                    if (isStreaming) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_stop),
+                            contentDescription = null
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null
+                        )
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (isStreaming) "Stop Live Stream" else "Start Live Stream",
@@ -574,7 +583,7 @@ fun MainScreen(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(imageVector = Icons.Default.BatteryChargingFull, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                    Icon(painter = painterResource(id = R.drawable.ic_battery_charging_full), contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Disable Battery Optimization (Prevent OS Kill)")
                 }
@@ -615,7 +624,7 @@ fun MainScreen(viewModel: MainViewModel) {
                                 modifier = Modifier.minimumInteractiveComponentSize()
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.ContentCopy,
+                                    painter = painterResource(id = R.drawable.ic_content_copy),
                                     contentDescription = "Copy Logs",
                                     tint = Color.LightGray,
                                     modifier = Modifier.size(18.dp)

@@ -69,8 +69,30 @@ jobs:
             gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace
           fi
 
-      - name: Verify APK output
-        run: ls -lh app/build/outputs/apk/debug/app-debug.apk
+      - name: Sign APK with v1, v2, and v3 schemes and verify
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          ALIGNED_PATH="app/build/outputs/apk/debug/app-debug-aligned.apk"
+          APKSIGNER="$SDK_DIR/build-tools/37.0.0/apksigner"
+          ZIPALIGN="$SDK_DIR/build-tools/37.0.0/zipalign"
+          if [ -x "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -f -P 16 4 "$APK_PATH" "$ALIGNED_PATH" && mv "$ALIGNED_PATH" "$APK_PATH"
+          fi
+          "$APKSIGNER" sign \
+            --ks debug.keystore \
+            --ks-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --key-pass pass:android \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            "$APK_PATH"
+          if [ -x "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -c -P 16 4 "$APK_PATH"
+          fi
+          "$APKSIGNER" verify --min-sdk-version 21 --verbose "$APK_PATH"
+          ls -lh "$APK_PATH"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
