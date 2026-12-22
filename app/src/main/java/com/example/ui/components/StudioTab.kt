@@ -1,6 +1,9 @@
 package com.example.ui.components
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -86,6 +89,7 @@ fun StudioTab(
     val broadcastPrivacy by viewModel.broadcastPrivacy.collectAsStateWithLifecycle()
     val authLoading by viewModel.authLoading.collectAsStateWithLifecycle()
     val authMessage by viewModel.authMessage.collectAsStateWithLifecycle()
+    val signingSha1 by viewModel.signingSha1.collectAsStateWithLifecycle()
 
     val serverUrl by viewModel.serverUrl.collectAsStateWithLifecycle()
     val streamKey by viewModel.streamKey.collectAsStateWithLifecycle()
@@ -457,17 +461,45 @@ fun StudioTab(
                     }
 
                     AnimatedVisibility(visible = !authMessage.isNullOrBlank()) {
+                        val msg = authMessage.orEmpty()
+                        val needsSha1Copy = msg.contains("SHA-1", ignoreCase = true) ||
+                            msg.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) ||
+                            msg.contains("code 10", ignoreCase = true)
                         Surface(
-                            color = MaterialTheme.colorScheme.surface,
+                            color = if (needsSha1Copy) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = authMessage ?: "",
+                            Column(
                                 modifier = Modifier.padding(10.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (needsSha1Copy) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
+                                )
+                                if (needsSha1Copy) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("APK SHA-1", signingSha1))
+                                            Toast.makeText(context, "Copied SHA-1: $signingSha1", Toast.LENGTH_LONG).show()
+                                        },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("copy_sha1_button")
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_content_copy),
+                                            contentDescription = "Copy APK SHA-1",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Copy APK SHA-1")
+                                    }
+                                }
+                            }
                         }
                     }
 

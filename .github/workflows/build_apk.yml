@@ -38,7 +38,10 @@ jobs:
       - name: Ensure debug keystore exists
         run: |
           if [ -f debug.keystore.base64 ]; then
+            echo "Found debug.keystore.base64 — restoring project signing keystore..."
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || true
+          else
+            echo "::warning::debug.keystore.base64 is missing! Google Sign-In/YouTube OAuth will show UNREGISTERED_ON_API_CONSOLE unless the generated SHA-1 below is registered in Google Cloud Console."
           fi
           if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
             echo "Generating fallback debug.keystore..."
@@ -52,6 +55,13 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          echo "Signing certificate fingerprints:"
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
+          if [ -f app/google-services.json ]; then
+            echo "Found app/google-services.json"
+          else
+            echo "::warning::app/google-services.json is missing! Built-in FirebaseOptions fallback will be used at runtime."
           fi
 
       - name: Setup Gradle 9.3.1
@@ -67,6 +77,12 @@ jobs:
           else
             echo "Gradle wrapper missing; falling back to installed gradle 9.3.1"
             gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace
+          fi
+          if [ -f app/build/generated/res/processDebugGoogleServices/values/values.xml ]; then
+            echo "Google Services resources generated:"
+            grep -E "google_app_id|project_id" app/build/generated/res/processDebugGoogleServices/values/values.xml || true
+          else
+            echo "::warning::Google Services resources not generated (fallback Firebase init will run at startup)."
           fi
 
       - name: Sign APK with v1, v2, and v3 schemes and verify

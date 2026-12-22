@@ -64,7 +64,7 @@ object GoogleYouTubeAuthHelper {
                     }
                 }
                 .addOnFailureListener { e ->
-                    cont.resumeWithException(IllegalStateException(formatGoogleError(e), e))
+                    cont.resumeWithException(IllegalStateException(formatGoogleError(e, activity), e))
                 }
         }
     }
@@ -100,24 +100,33 @@ object GoogleYouTubeAuthHelper {
             result.accessToken?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("YouTube permission was denied or no access token was returned.")
         } catch (e: Exception) {
-            throw IllegalStateException(formatGoogleError(e), e)
+            throw IllegalStateException(formatGoogleError(e, activity), e)
         }
     }
 
-    fun formatGoogleError(e: Throwable): String {
+    fun formatGoogleError(e: Throwable, context: Context? = null): String {
+        val pkg = context?.packageName ?: "com.aistudio.loopstreampro.kzvqrm"
+        val sha1 = context?.let { AppSigningInfo.getSigningSha1(it) } ?: "UNKNOWN"
         return if (e is ApiException) {
-            when (e.statusCode) {
-                CommonStatusCodes.DEVELOPER_ERROR ->
-                    "Google OAuth setup mismatch (code 10). Check Android OAuth Client package 'com.aistudio.loopstreampro.kzvqrm' and SHA-1 in Google Cloud Console."
-                CommonStatusCodes.CANCELED ->
+            val rawMsg = e.message.orEmpty()
+            when {
+                rawMsg.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) ||
+                    e.statusCode == CommonStatusCodes.DEVELOPER_ERROR ->
+                    "APK SHA-1 is not registered in Google Cloud OAuth (code ${e.statusCode}).\nPackage: $pkg\nThis APK SHA-1: $sha1\nAdd this exact SHA-1 under Android OAuth Client in Google Cloud Console (or sync debug.keystore.base64 to GitHub)."
+                e.statusCode == CommonStatusCodes.CANCELED ->
                     "Google sign-in was cancelled (code 16). Make sure your Gmail is added under Test Users and click Continue."
-                CommonStatusCodes.NETWORK_ERROR ->
+                e.statusCode == CommonStatusCodes.NETWORK_ERROR ->
                     "Network error during Google sign-in (code 7). Check your internet connection."
                 else ->
-                    "Google sign-in error (code ${e.statusCode}): ${e.message ?: "Unknown"}"
+                    "Google sign-in error (code ${e.statusCode}): ${rawMsg.ifBlank { "Unknown" }}"
             }
         } else {
-            e.message ?: e::class.java.simpleName
+            val rawMsg = e.message ?: e::class.java.simpleName
+            if (rawMsg.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true)) {
+                "APK SHA-1 is not registered in Google Cloud OAuth.\nPackage: $pkg\nThis APK SHA-1: $sha1"
+            } else {
+                rawMsg
+            }
         }
     }
 

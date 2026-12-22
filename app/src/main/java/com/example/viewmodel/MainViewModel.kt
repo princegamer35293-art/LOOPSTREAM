@@ -4,15 +4,20 @@ import android.app.Activity
 import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GuardianAutoAction
 import com.example.ai.GuardianChatMessage
 import com.example.ai.GuardianDiagnosis
 import com.example.ai.StreamGuardianAi
+import com.example.ai.ensureFirebaseInitialized
+import com.example.data.AppSigningInfo
 import com.example.data.GoogleYouTubeAuthHelper
 import com.example.data.StreamPreferences
 import com.example.data.YouTubeApiClient
@@ -107,6 +112,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _lastAutoFixApplied = MutableStateFlow<String?>(null)
     val lastAutoFixApplied: StateFlow<String?> = _lastAutoFixApplied.asStateFlow()
 
+    private val _signingSha1 = MutableStateFlow(AppSigningInfo.getSigningSha1(application))
+    val signingSha1: StateFlow<String> = _signingSha1.asStateFlow()
+
     private var lastAutoDiagnosisMs = 0L
     private var lastAutoRestartMs = 0L
     private var lastObservedReconnectBucket = 0
@@ -149,6 +157,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val logs: StateFlow<List<String>> = StreamEngineState.logs
 
     init {
+        refreshBatterySnapshot()
+        StreamEngineState.addLog("APK SHA-1: ${_signingSha1.value}")
+
         viewModelScope.launch {
             _serverUrl.value = prefs.serverUrlFlow.first()
             _streamKey.value = prefs.streamKeyFlow.first()
@@ -203,6 +214,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastAutoDiagnosisMs = now
         StreamEngineState.addLog("AI Guardian triggered auto-scan: $reason")
         runAiDiagnosis(applyAutoFix = true)
+    }
+
+    private fun refreshBatterySnapshot() {
+        try {
+            val intent = getApplication<Application>().registerReceiver(
+                null,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            )
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 100
+                val tempC = if (tempTenths > 0) tempTenths / 10f else 0f
+                StreamEngineState.setBatteryInfo(tempC, pct)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun updateServerUrl(url: String) {
@@ -422,6 +451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (uris.isEmpty()) {
             StreamEngineState.addLog("Cannot start stream: Playlist is empty.")
+            Toast.makeText(context, "Add at least 1 video in the Playlist tab first.", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -461,6 +491,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val context = getApplication<Application>()
         if (_streamKey.value.isBlank()) {
             StreamEngineState.addLog("Cannot start stream: Enter your YouTube Stream Key or tap Sync / Create Live first.")
+            Toast.makeText(context, "Enter your YouTube Stream Key or connect Google first.", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -636,7 +667,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "Sign-in cancelled (resultCode=$resultCode). Check Android OAuth Client (SHA-1 & package 'com.aistudio.loopstreampro.kzvqrm') and add your Gmail under Test Users in Google Cloud Console."
             }
         } catch (e: Exception) {
-            GoogleYouTubeAuthHelper.formatGoogleError(e)
+            GoogleYouTubeAuthHelper.formatGoogleError(e, activity)
         }
         _authMessage.value = detail
         _authLoading.value = false
@@ -766,6 +797,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _aiDiagnosisState.value = AiDiagnosisUiState.Loading
             try {
+                if (!ensureFirebaseInitialized(getApplication())) {
+                    _aiDiagnosisState.value = AiDiagnosisUiState.Error(
+                        "Firebase could not initialize. Rebuild APK with google-services.json or contact support."
+                    )
+                    return@launch
+                }
                 val snapshot = buildTelemetrySnapshot()
                 val diagnosis = StreamGuardianAi.diagnoseStream(snapshot)
                 _aiDiagnosisState.value = AiDiagnosisUiState.Success(diagnosis)
@@ -877,6 +914,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
+                if (!ensureFirebaseInitialized(getApplication())) {
+                    _aiChatState.value = AiChatUiState.Error(
+                        "Firebase could not initialize. Please try again after updating the app."
+                    )
+                    return@launch
+                }
                 val reply = StreamGuardianAi.askGuardianStream(
                     question = trimmed,
                     telemetrySnapshot = buildTelemetrySnapshot(),
