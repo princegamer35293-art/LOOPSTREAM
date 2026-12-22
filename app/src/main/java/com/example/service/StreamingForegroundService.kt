@@ -222,7 +222,11 @@ class StreamingForegroundService : Service() {
                 StreamEngineState.addLog("Network connection dropped! Waiting to reconnect...")
             }
         }
-        cm.registerNetworkCallback(request, networkCallback!!)
+        try {
+            cm.registerNetworkCallback(request, networkCallback!!)
+        } catch (e: Exception) {
+            StreamEngineState.addLog("Network monitor notice: ${e.message}")
+        }
     }
 
     private fun startStreamingEngine(
@@ -251,13 +255,16 @@ class StreamingForegroundService : Service() {
         if (streamKey.isBlank()) {
             StreamEngineState.updateState(StreamState.ERROR)
             StreamEngineState.addLog("ERROR: YouTube Stream Key is empty! Paste your stream key from YouTube Studio and try again.")
-            updateHighPriorityNotification("Error: Stream Key Missing")
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             return
         }
 
         if (uris.isEmpty()) {
             StreamEngineState.updateState(StreamState.ERROR)
             StreamEngineState.addLog("ERROR: Playlist is empty. Add at least one H.264 MP4 video.")
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             return
         }
 
@@ -326,7 +333,7 @@ class StreamingForegroundService : Service() {
                         val monthlyUsedGb = monthlyUsedBytes / (1024.0 * 1024.0 * 1024.0)
                         if (monthlyUsedGb >= dataCapGb) {
                             StreamEngineState.updateState(StreamState.PAUSED_DATA_CAP)
-                            StreamEngineState.addLog("PAUSED: Monthly Data Cap reached (${String.format("%.2f", monthlyUsedGb)} GB / $dataCapGb GB).")
+                            StreamEngineState.addLog("PAUSED: Monthly Data Cap reached (${String.format(java.util.Locale.US, "%.2f", monthlyUsedGb)} GB / $dataCapGb GB).")
                             updateHighPriorityNotification("Stream Paused: Monthly Data Cap Reached!")
                             delay(10000)
                             continue
@@ -646,8 +653,11 @@ class StreamingForegroundService : Service() {
                         }
 
                         if (playableVideosInCycle == 0) {
+                            publisher.close()
+                            releaseLocks()
                             StreamEngineState.updateState(StreamState.ERROR)
                             StreamEngineState.addLog("ERROR: No playable H.264 (video/avc) MP4 videos found in playlist!")
+                            stopForeground(STOP_FOREGROUND_REMOVE)
                             return@launch
                         }
 
@@ -698,9 +708,11 @@ class StreamingForegroundService : Service() {
                         errMsg.contains("Rejected", ignoreCase = true) ||
                         errMsg.contains("Stream Key is empty", ignoreCase = true)
                     ) {
+                        releaseLocks()
                         StreamEngineState.updateState(StreamState.ERROR)
                         StreamEngineState.addLog("STREAM REJECTED: $errMsg. Check your YouTube Stream Key and Server URL.")
                         updateHighPriorityNotification("Stream Rejected: Check YouTube Key")
+                        stopForeground(STOP_FOREGROUND_REMOVE)
                         return@launch
                     }
 
@@ -763,9 +775,9 @@ class StreamingForegroundService : Service() {
     private fun formatBytes(bytes: Long): String {
         val mb = bytes / (1024.0 * 1024.0)
         return if (mb > 1024) {
-            String.format("%.2f GB", mb / 1024.0)
+            String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
         } else {
-            String.format("%.1f MB", mb)
+            String.format(java.util.Locale.US, "%.1f MB", mb)
         }
     }
 

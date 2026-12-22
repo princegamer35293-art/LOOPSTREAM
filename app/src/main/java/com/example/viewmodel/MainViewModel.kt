@@ -1,12 +1,18 @@
 package com.example.viewmodel
 
+import android.app.Activity
 import android.app.Application
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
+import com.example.data.GoogleYouTubeAuthHelper
 import com.example.data.StreamPreferences
+import com.example.data.YouTubeApiClient
+import com.example.data.YouTubeAuthOutcome
 import com.example.service.StreamEngineState
 import com.example.service.StreamState
 import com.example.service.StreamingForegroundService
@@ -21,8 +27,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = StreamPreferences(application)
 
-    val serverUrl: StateFlow<String> = prefs.serverUrlFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "rtmps://a.rtmps.youtube.com/live2")
-    val streamKey: StateFlow<String> = prefs.streamKeyFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    private val _serverUrl = MutableStateFlow("rtmps://a.rtmps.youtube.com/live2")
+    val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
+
+    private val _streamKey = MutableStateFlow("")
+    val streamKey: StateFlow<String> = _streamKey.asStateFlow()
+
     val quality: StateFlow<String> = prefs.qualityFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "480p Quiz / Data Saver (700 kbps, 24 fps)")
     val infiniteLoop: StateFlow<Boolean> = prefs.infiniteLoopFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
     val shuffle: StateFlow<Boolean> = prefs.shuffleFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
@@ -36,6 +46,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val quietStartMinute: StateFlow<Int> = prefs.quietStartMinuteFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val quietEndHour: StateFlow<Int> = prefs.quietEndHourFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 7)
     val quietEndMinute: StateFlow<Int> = prefs.quietEndMinuteFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val connectedEmail: StateFlow<String> = prefs.connectedEmailFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val connectedDisplayName: StateFlow<String> = prefs.connectedDisplayNameFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val youtubeChannelId: StateFlow<String> = prefs.youtubeChannelIdFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val youtubeChannelTitle: StateFlow<String> = prefs.youtubeChannelTitleFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val youtubeChannelHandle: StateFlow<String> = prefs.youtubeChannelHandleFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val youtubeSubscriberCount: StateFlow<String> = prefs.youtubeSubscriberCountFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+
+    private val _authLoading = MutableStateFlow(false)
+    val authLoading: StateFlow<Boolean> = _authLoading.asStateFlow()
+
+    private val _authMessage = MutableStateFlow<String?>(null)
+    val authMessage: StateFlow<String?> = _authMessage.asStateFlow()
+
+    private val _pendingEmail = MutableStateFlow("")
+    private val _pendingDisplayName = MutableStateFlow("")
 
     private val _playlistItems = MutableStateFlow<List<PlaylistItem>>(emptyList())
     val playlistItems: StateFlow<List<PlaylistItem>> = _playlistItems.asStateFlow()
@@ -53,6 +79,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            _serverUrl.value = prefs.serverUrlFlow.first()
+            _streamKey.value = prefs.streamKeyFlow.first()
             val uris = prefs.playlistUrisFlow.first()
             val names = prefs.playlistNamesFlow.first()
             val items = mutableListOf<PlaylistItem>()
@@ -65,14 +93,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateServerUrl(url: String) { viewModelScope.launch { prefs.saveServerUrl(url) } }
-    fun updateStreamKey(key: String) { viewModelScope.launch { prefs.saveStreamKey(key) } }
+    fun updateServerUrl(url: String) {
+        _serverUrl.value = url
+        viewModelScope.launch { prefs.saveServerUrl(url) }
+    }
+    fun updateStreamKey(key: String) {
+        _streamKey.value = key
+        viewModelScope.launch { prefs.saveStreamKey(key) }
+    }
     fun updateQuality(q: String) { viewModelScope.launch { prefs.saveQuality(q) } }
     fun updateInfiniteLoop(enabled: Boolean) { viewModelScope.launch { prefs.saveInfiniteLoop(enabled) } }
     fun updateShuffle(enabled: Boolean) { viewModelScope.launch { prefs.saveShuffle(enabled) } }
     fun updateAutoRestart8h(enabled: Boolean) { viewModelScope.launch { prefs.saveAutoRestart8h(enabled) } }
     fun updateDataCapEnabled(enabled: Boolean) { viewModelScope.launch { prefs.saveDataCapEnabled(enabled) } }
-    fun updateDataCapLimitGb(limit: Float) { viewModelScope.launch { prefs.saveDataCapLimitGb(limit) } }
+    fun updateDataCapLimitGb(limit: Float) {
+        if (limit > 0f) {
+            viewModelScope.launch { prefs.saveDataCapLimitGb(limit) }
+        }
+    }
     
     fun resetCounters() {
         viewModelScope.launch {
@@ -180,15 +218,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             StreamEngineState.addLog("Cannot start stream: Playlist is empty.")
             return
         }
-        if (streamKey.value.isBlank()) {
+        if (_streamKey.value.isBlank()) {
             StreamEngineState.addLog("Cannot start stream: Enter your YouTube Stream Key first.")
             return
         }
 
         val intent = Intent(context, StreamingForegroundService::class.java).apply {
             action = StreamingForegroundService.ACTION_START
-            putExtra(StreamingForegroundService.EXTRA_URL, serverUrl.value)
-            putExtra(StreamingForegroundService.EXTRA_KEY, streamKey.value)
+            putExtra(StreamingForegroundService.EXTRA_URL, _serverUrl.value.trim())
+            putExtra(StreamingForegroundService.EXTRA_KEY, _streamKey.value.trim())
             putExtra(StreamingForegroundService.EXTRA_QUALITY, quality.value)
             putExtra(StreamingForegroundService.EXTRA_INFINITE, infiniteLoop.value)
             putExtra(StreamingForegroundService.EXTRA_SHUFFLE, shuffle.value)
@@ -216,5 +254,144 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             action = StreamingForegroundService.ACTION_STOP
         }
         context.startService(intent)
+    }
+
+    fun connectGoogleAccount(
+        activity: Activity,
+        onNeedsConsent: (PendingIntent) -> Unit
+    ) {
+        if (_authLoading.value) return
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            try {
+                val webClientId = activity.getString(R.string.google_web_client_id)
+                StreamEngineState.addLog("Starting Google Sign-In...")
+                val account = GoogleYouTubeAuthHelper.signInWithGoogle(activity, webClientId)
+                _pendingEmail.value = account.email
+                _pendingDisplayName.value = account.displayName
+                StreamEngineState.addLog("Signed in as ${account.email}. Requesting YouTube channel access...")
+
+                when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
+                    is YouTubeAuthOutcome.Authorized -> {
+                        syncChannelAndStreamKey(auth.accessToken, account.email, account.displayName)
+                    }
+                    is YouTubeAuthOutcome.NeedsConsent -> {
+                        _authLoading.value = false
+                        onNeedsConsent(auth.pendingIntent)
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Google sign-in failed."
+                _authMessage.value = msg
+                _authLoading.value = false
+                StreamEngineState.addLog("Google/YouTube connect failed: $msg")
+            }
+        }
+    }
+
+    fun fetchStreamKeyFromYouTube(
+        activity: Activity,
+        onNeedsConsent: (PendingIntent) -> Unit
+    ) {
+        if (_authLoading.value) return
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            try {
+                val email = connectedEmail.value.ifBlank { _pendingEmail.value }
+                val name = connectedDisplayName.value.ifBlank { _pendingDisplayName.value }
+                _pendingEmail.value = email
+                _pendingDisplayName.value = name
+
+                when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
+                    is YouTubeAuthOutcome.Authorized -> {
+                        syncChannelAndStreamKey(auth.accessToken, email, name)
+                    }
+                    is YouTubeAuthOutcome.NeedsConsent -> {
+                        _authLoading.value = false
+                        onNeedsConsent(auth.pendingIntent)
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Failed to authorize YouTube access."
+                _authMessage.value = msg
+                _authLoading.value = false
+                StreamEngineState.addLog("YouTube sync failed: $msg")
+            }
+        }
+    }
+
+    fun onYouTubeConsentResult(activity: Activity, data: Intent?) {
+        viewModelScope.launch {
+            _authLoading.value = true
+            _authMessage.value = null
+            try {
+                val token = GoogleYouTubeAuthHelper.extractTokenFromConsentResult(activity, data)
+                val email = _pendingEmail.value.ifBlank { connectedEmail.value }
+                val name = _pendingDisplayName.value.ifBlank { connectedDisplayName.value }
+                syncChannelAndStreamKey(token, email, name)
+            } catch (e: Exception) {
+                val msg = e.message ?: "YouTube permission was denied."
+                _authMessage.value = msg
+                _authLoading.value = false
+                StreamEngineState.addLog("YouTube authorization failed: $msg")
+            }
+        }
+    }
+
+    private suspend fun syncChannelAndStreamKey(
+        accessToken: String,
+        email: String,
+        displayName: String
+    ) {
+        try {
+            val channel = YouTubeApiClient.fetchMyChannel(accessToken)
+            prefs.saveConnectedAccount(
+                email = email,
+                displayName = displayName,
+                channelId = channel.channelId,
+                channelTitle = channel.title,
+                channelHandle = channel.customUrl,
+                subscriberCount = channel.subscriberCount
+            )
+            StreamEngineState.addLog("Connected YouTube channel: ${channel.title} (${channel.customUrl.ifBlank { channel.channelId }})")
+
+            val liveStream = try {
+                YouTubeApiClient.fetchReusableLiveStream(accessToken)
+            } catch (e: Exception) {
+                StreamEngineState.addLog("Note: could not auto-fetch stream key (${e.message}). Paste it manually if needed.")
+                null
+            }
+
+            if (liveStream != null) {
+                _serverUrl.value = liveStream.ingestionAddress
+                _streamKey.value = liveStream.streamKey
+                prefs.saveServerUrl(liveStream.ingestionAddress)
+                prefs.saveStreamKey(liveStream.streamKey)
+                _authMessage.value = "Channel linked & Stream Key synced (${liveStream.title})."
+                StreamEngineState.addLog("Synced Stream Key from YouTube: ${liveStream.title} (${liveStream.streamStatus})")
+            } else {
+                _authMessage.value = "Channel linked! No reusable live stream found — open YouTube Studio once to enable Live & create a key."
+                StreamEngineState.addLog("No existing YouTube live stream found. Enable Live in YouTube Studio or paste your key manually.")
+            }
+        } catch (e: Exception) {
+            val msg = e.message ?: "Failed to load YouTube channel."
+            _authMessage.value = msg
+            StreamEngineState.addLog("YouTube channel sync error: $msg")
+        } finally {
+            _authLoading.value = false
+        }
+    }
+
+    fun disconnectGoogleAccount() {
+        viewModelScope.launch {
+            GoogleYouTubeAuthHelper.clearSession(getApplication())
+            prefs.clearConnectedAccount()
+            _pendingEmail.value = ""
+            _pendingDisplayName.value = ""
+            _authMessage.value = null
+            StreamEngineState.addLog("Disconnected Google/YouTube account.")
+        }
     }
 }

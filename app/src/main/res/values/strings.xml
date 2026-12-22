@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">LoopStream Pro</string>
+    <string name="google_web_client_id" translatable="false">989474619786-u5k4joomuun9624jfn15lmhmbe7o9tbp.apps.googleusercontent.com</string>
 </resources>

@@ -28,6 +28,12 @@ class StreamPreferences(private val context: Context) {
         val QUIET_END_MINUTE = intPreferencesKey("quiet_end_minute")
         val PLAYLIST_URIS = stringPreferencesKey("playlist_uris")
         val PLAYLIST_NAMES = stringPreferencesKey("playlist_names")
+        val CONNECTED_EMAIL = stringPreferencesKey("connected_email")
+        val CONNECTED_DISPLAY_NAME = stringPreferencesKey("connected_display_name")
+        val YOUTUBE_CHANNEL_ID = stringPreferencesKey("youtube_channel_id")
+        val YOUTUBE_CHANNEL_TITLE = stringPreferencesKey("youtube_channel_title")
+        val YOUTUBE_CHANNEL_HANDLE = stringPreferencesKey("youtube_channel_handle")
+        val YOUTUBE_SUBSCRIBER_COUNT = stringPreferencesKey("youtube_subscriber_count")
     }
 
     val serverUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[SERVER_URL] ?: "rtmps://a.rtmps.youtube.com/live2" }
@@ -53,6 +59,12 @@ class StreamPreferences(private val context: Context) {
         val raw = prefs[PLAYLIST_NAMES] ?: ""
         if (raw.isBlank()) emptyList() else raw.split("|||")
     }
+    val connectedEmailFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[CONNECTED_EMAIL] ?: "" }
+    val connectedDisplayNameFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[CONNECTED_DISPLAY_NAME] ?: "" }
+    val youtubeChannelIdFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_CHANNEL_ID] ?: "" }
+    val youtubeChannelTitleFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_CHANNEL_TITLE] ?: "" }
+    val youtubeChannelHandleFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_CHANNEL_HANDLE] ?: "" }
+    val youtubeSubscriberCountFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[YOUTUBE_SUBSCRIBER_COUNT] ?: "" }
 
     suspend fun saveServerUrl(url: String) { context.dataStore.edit { it[SERVER_URL] = url } }
     suspend fun saveStreamKey(key: String) { context.dataStore.edit { it[STREAM_KEY] = key } }
@@ -89,6 +101,35 @@ class StreamPreferences(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[PLAYLIST_URIS] = uris.joinToString("|||")
             prefs[PLAYLIST_NAMES] = names.joinToString("|||")
+        }
+    }
+
+    suspend fun saveConnectedAccount(
+        email: String,
+        displayName: String,
+        channelId: String,
+        channelTitle: String,
+        channelHandle: String,
+        subscriberCount: String
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[CONNECTED_EMAIL] = email
+            prefs[CONNECTED_DISPLAY_NAME] = displayName
+            prefs[YOUTUBE_CHANNEL_ID] = channelId
+            prefs[YOUTUBE_CHANNEL_TITLE] = channelTitle
+            prefs[YOUTUBE_CHANNEL_HANDLE] = channelHandle
+            prefs[YOUTUBE_SUBSCRIBER_COUNT] = subscriberCount
+        }
+    }
+
+    suspend fun clearConnectedAccount() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(CONNECTED_EMAIL)
+            prefs.remove(CONNECTED_DISPLAY_NAME)
+            prefs.remove(YOUTUBE_CHANNEL_ID)
+            prefs.remove(YOUTUBE_CHANNEL_TITLE)
+            prefs.remove(YOUTUBE_CHANNEL_HANDLE)
+            prefs.remove(YOUTUBE_SUBSCRIBER_COUNT)
         }
     }
 }
