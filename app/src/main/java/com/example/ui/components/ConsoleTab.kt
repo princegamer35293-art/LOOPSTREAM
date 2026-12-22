@@ -44,7 +44,9 @@ fun ConsoleTab(viewModel: MainViewModel) {
             }
             "Errors" -> logs.filter {
                 it.contains("error", true) || it.contains("fail", true) || it.contains("cancel", true) ||
-                    it.contains("warn", true) || it.contains("reject", true) || it.contains("disconnect", true)
+                    it.contains("warn", true) || it.contains("reject", true) || it.contains("disconnect", true) ||
+                    it.contains("timeout", true) || it.contains("hung", true) || it.contains("invalid", true) ||
+                    it.contains("unregistered", true) || it.contains("interrupted", true) || it.contains("stop:", true)
             }
             else -> logs
         }
@@ -116,10 +118,12 @@ fun ConsoleTab(viewModel: MainViewModel) {
             Row {
                 IconButton(
                     onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText("LoopStream Logs", logs.joinToString("\n"))
-                        clipboard.setPrimaryClip(clip)
-                        Toast.makeText(context, "Logs copied", Toast.LENGTH_SHORT).show()
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        if (clipboard != null) {
+                            val clip = ClipData.newPlainText("LoopStream Logs", logs.joinToString("\n"))
+                            clipboard.setPrimaryClip(clip)
+                            Toast.makeText(context, "Logs copied", Toast.LENGTH_SHORT).show()
+                        }
                     },
                     modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
@@ -169,9 +173,12 @@ fun ConsoleTab(viewModel: MainViewModel) {
                     itemsIndexed(filteredLogs) { _, line ->
                         val color = when {
                             line.contains("error", true) || line.contains("fail", true) ||
-                                line.contains("reject", true) || line.contains("cancel", true) -> Color(0xFFFF6B6B)
+                                line.contains("reject", true) || line.contains("cancel", true) ||
+                                line.contains("invalid", true) || line.contains("unregistered", true) ||
+                                line.contains("timeout", true) || line.contains("interrupted", true) -> Color(0xFFFF6B6B)
                             line.contains("warn", true) || line.contains("retry", true) ||
-                                line.contains("paused", true) -> StudioAmber
+                                line.contains("paused", true) || line.contains("hung", true) ||
+                                line.contains("stop:", true) -> StudioAmber
                             else -> StudioEmerald
                         }
                         Text(

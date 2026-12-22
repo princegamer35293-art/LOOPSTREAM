@@ -712,17 +712,24 @@ class RtmpPublisher(
                     "onStatus" -> {
                         val info = decoded.getOrNull(3) as? Map<*, *>
                         val code = info?.get("code") as? String ?: "Unknown"
+                        val level = info?.get("level") as? String ?: ""
                         val desc = info?.get("description") as? String
                         val msg = if (!desc.isNullOrBlank()) "$code ($desc)" else code
                         if (code.contains("Publish.Start", ignoreCase = true)) {
                             publishStartDeferred?.let { if (!it.isCompleted) it.complete(code) }
-                        } else if (code.contains("Failed", ignoreCase = true) ||
+                        } else if (level.equals("error", ignoreCase = true) ||
+                            code.contains("Failed", ignoreCase = true) ||
                             code.contains("BadName", ignoreCase = true) ||
                             code.contains("Error", ignoreCase = true) ||
-                            code.contains("Rejected", ignoreCase = true)
+                            code.contains("Rejected", ignoreCase = true) ||
+                            code.contains("Unpublish", ignoreCase = true)
                         ) {
                             lastError = msg
                             publishStartDeferred?.let { if (!it.isCompleted) it.complete(msg) }
+                            // Drop dead mid-stream publish so service reconnects immediately
+                            if (publishStartDeferred?.isCompleted == true) {
+                                running.set(false)
+                            }
                         } else {
                             onLog("RTMP status: $msg")
                         }

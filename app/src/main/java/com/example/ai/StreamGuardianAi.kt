@@ -207,7 +207,12 @@ object StreamGuardianAi {
             throw IllegalStateException("AI returned an empty diagnosis.")
         }
 
-        val json = JSONObject(rawJson)
+        val cleanedJson = rawJson.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val json = JSONObject(cleanedJson)
         val severity = json.optString("severity", "WARNING")
         val summary = json.optString("summary", "Diagnosis complete.")
         val rootCause = json.optString("rootCause", "Unknown")

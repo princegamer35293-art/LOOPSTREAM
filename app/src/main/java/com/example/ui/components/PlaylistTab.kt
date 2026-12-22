@@ -114,25 +114,33 @@ fun PlaylistTab(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Infinite Loop", style = MaterialTheme.typography.bodyMedium)
-                            Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Infinite Loop", style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Switch(
                                 checked = infiniteLoop,
                                 onCheckedChange = { viewModel.updateInfiniteLoop(it) },
-                                enabled = isEditable
+                                enabled = isEditable,
+                                modifier = Modifier.minimumInteractiveComponentSize()
                             )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Shuffle", style = MaterialTheme.typography.bodyMedium)
-                            Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Shuffle", style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Switch(
                                 checked = shuffle,
                                 onCheckedChange = { viewModel.updateShuffle(it) },
-                                enabled = isEditable
+                                enabled = isEditable,
+                                modifier = Modifier.minimumInteractiveComponentSize()
                             )
                         }
                     }

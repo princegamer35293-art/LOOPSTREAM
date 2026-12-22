@@ -36,10 +36,15 @@ jobs:
           echo "sdk.dir=$SDK_DIR" > local.properties
 
       - name: Ensure debug keystore exists
+        env:
+          DEBUG_KEYSTORE_BASE64_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           if [ -f debug.keystore.base64 ]; then
             echo "Found debug.keystore.base64 — restoring project signing keystore..."
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || true
+          elif [ -n "$DEBUG_KEYSTORE_BASE64_SECRET" ]; then
+            echo "Found DEBUG_KEYSTORE_BASE64 secret — restoring project signing keystore..."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64_SECRET" | tr -d '\r\n ' | base64 -d > debug.keystore || true
           else
             echo "::warning::debug.keystore.base64 is missing! Google Sign-In/YouTube OAuth will show UNREGISTERED_ON_API_CONSOLE unless the generated SHA-1 below is registered in Google Cloud Console."
           fi

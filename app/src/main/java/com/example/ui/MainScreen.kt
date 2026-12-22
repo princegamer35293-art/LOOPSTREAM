@@ -177,7 +177,11 @@ fun MainScreen(viewModel: MainViewModel) {
                                 }
                                 context.startActivity(intent)
                             } catch (_: Exception) {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                } catch (_: Exception) {
+                                    android.widget.Toast.makeText(context, "Open Settings → Battery to disable optimization.", android.widget.Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                         modifier = Modifier.minimumInteractiveComponentSize()

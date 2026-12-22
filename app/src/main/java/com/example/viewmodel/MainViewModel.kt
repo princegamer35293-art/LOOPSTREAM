@@ -161,6 +161,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         StreamEngineState.addLog("APK SHA-1: ${_signingSha1.value}")
 
         viewModelScope.launch {
+            val lastStop = try { prefs.lastStopReasonFlow.first() } catch (_: Exception) { "" }
+            if (lastStop.isNotBlank()) {
+                StreamEngineState.addLog("Last session stop: $lastStop")
+            }
             _serverUrl.value = prefs.serverUrlFlow.first()
             _streamKey.value = prefs.streamKeyFlow.first()
             _broadcastTitle.value = prefs.broadcastTitleFlow.first()
@@ -337,8 +341,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun inspectAndUpdateItem(index: Int, uriString: String) {
         val meta = VideoInspector.inspect(getApplication(), uriString)
         val current = _playlistItems.value.toMutableList()
-        if (index in current.indices && current[index].uri == uriString) {
-            current[index] = current[index].copy(meta = meta)
+        val targetIndex = when {
+            index in current.indices && current[index].uri == uriString -> index
+            else -> current.indexOfFirst { it.uri == uriString && !it.meta.inspected }
+        }
+        if (targetIndex in current.indices) {
+            current[targetIndex] = current[targetIndex].copy(meta = meta)
             _playlistItems.value = current
             saveCurrentPlaylist()
         }
@@ -624,7 +632,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 when (val auth = GoogleYouTubeAuthHelper.requestYouTubeAuthorization(activity)) {
                     is YouTubeAuthOutcome.Authorized -> {
-                        val status = YouTubeApiClient.fetchBroadcastStatus(auth.accessToken, broadcastId)
+                        var status = YouTubeApiClient.fetchBroadcastStatus(auth.accessToken, broadcastId)
+                        if (streamState.value == StreamState.LIVE &&
+                            (status.lifeCycleStatus.equals("ready", true) || status.lifeCycleStatus.equals("testing", true))
+                        ) {
+                            try {
+                                StreamEngineState.addLog("Broadcast stuck in '${status.lifeCycleStatus}' — forcing LIVE on YouTube...")
+                                status = YouTubeApiClient.transitionBroadcastToLive(auth.accessToken, broadcastId)
+                            } catch (te: Exception) {
+                                StreamEngineState.addLog("Force-LIVE transition skipped: ${te.message}")
+                            }
+                        }
                         _youtubeLiveStatus.value = status.lifeCycleStatus
                         _youtubeConcurrentViewers.value = status.concurrentViewers
                         _authMessage.value = "YouTube status: ${status.lifeCycleStatus.uppercase()} (${status.privacyStatus}) • ${status.concurrentViewers} watching"
@@ -818,10 +836,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val msg = e.message ?: "AI diagnosis failed."
+                val rawMsg = e.message ?: "AI diagnosis failed."
+                val msg = if (rawMsg.contains("App Check", ignoreCase = true) || rawMsg.contains("unexpected", ignoreCase = true)) {
+                    "$rawMsg\n(Tip: Install latest APK with reCAPTCHA App Check & ensure Google Play Services is updated.)"
+                } else {
+                    rawMsg
+                }
                 Log.e(VM_TAG, "AI diagnosis error", e)
                 _aiDiagnosisState.value = AiDiagnosisUiState.Error(msg)
-                StreamEngineState.addLog("AI Guardian error: $msg")
+                StreamEngineState.addLog("AI Guardian error: $rawMsg")
             }
         }
     }
@@ -940,7 +963,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val msg = e.message ?: "Could not reach AI Stream Guardian."
+                val rawMsg = e.message ?: "Could not reach AI Stream Guardian."
+                val msg = if (rawMsg.contains("App Check", ignoreCase = true) || rawMsg.contains("unexpected", ignoreCase = true)) {
+                    "$rawMsg\n(Tip: Rebuild/install latest APK so reCAPTCHA App Check activates.)"
+                } else {
+                    rawMsg
+                }
                 Log.e(VM_TAG, "AI chat failed", e)
                 _aiChatState.value = AiChatUiState.Error(msg)
             }

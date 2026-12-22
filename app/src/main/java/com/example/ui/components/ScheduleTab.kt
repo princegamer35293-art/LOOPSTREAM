@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -160,8 +161,13 @@ fun ScheduleTab(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
+                        val formattedCap = if (dataCapLimitGb % 1f == 0f) {
+                            dataCapLimitGb.toInt().toString()
+                        } else {
+                            String.format(Locale.US, "%.1f", dataCapLimitGb)
+                        }
                         Text(
-                            text = "Monthly: ${String.format(Locale.US, "%.2f", monthlyGb)} / ${String.format(Locale.US, "%.0f", dataCapLimitGb)} GB",
+                            text = "Monthly: ${String.format(Locale.US, "%.2f", monthlyGb)} / $formattedCap GB",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -350,7 +356,11 @@ fun ScheduleTab(
                                 }
                                 context.startActivity(intent)
                             } catch (_: Exception) {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "Open Settings → Battery to disable optimization.", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                         modifier = Modifier
@@ -374,6 +384,7 @@ fun ScheduleTab(
                                 }
                                 context.startActivity(intent)
                             } catch (_: Exception) {
+                                Toast.makeText(context, "Open Settings → Apps → LoopStream Pro.", Toast.LENGTH_SHORT).show()
                             }
                         },
                         modifier = Modifier

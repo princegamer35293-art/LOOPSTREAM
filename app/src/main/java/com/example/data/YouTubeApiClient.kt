@@ -151,6 +151,22 @@ object YouTubeApiClient {
         )
     }
 
+    suspend fun transitionBroadcastToLive(
+        accessToken: String,
+        broadcastId: String
+    ): YouTubeBroadcastStatus = withContext(Dispatchers.IO) {
+        val encId = URLEncoder.encode(broadcastId, "UTF-8")
+        val url = URL("https://www.googleapis.com/youtube/v3/liveBroadcasts/transition?broadcastStatus=live&id=$encId&part=status,snippet")
+        val json = performRequest("POST", url, accessToken, null)
+        val status = json.optJSONObject("status")
+        YouTubeBroadcastStatus(
+            broadcastId = broadcastId,
+            lifeCycleStatus = status?.optString("lifeCycleStatus", "live") ?: "live",
+            privacyStatus = status?.optString("privacyStatus", "public") ?: "public",
+            concurrentViewers = "0"
+        )
+    }
+
     /**
      * Ensures the connected channel has both a reusable RTMPS liveStream and an
      * auto-start public liveBroadcast bound together so streaming immediately goes

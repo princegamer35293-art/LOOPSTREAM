@@ -142,6 +142,7 @@ class StreamingForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var streamingJob: Job? = null
     private var telemetryJob: Job? = null
+    private var watchdogJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var isNetworkAvailable = true
     @Volatile private var skipNextRequested = false
@@ -155,6 +156,7 @@ class StreamingForegroundService : Service() {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_SKIP_NEXT = "ACTION_SKIP_NEXT"
+        const val ACTION_AUTO_RESUME = "ACTION_AUTO_RESUME"
         const val EXTRA_URL = "EXTRA_URL"
         const val EXTRA_KEY = "EXTRA_KEY"
         const val EXTRA_QUALITY = "EXTRA_QUALITY"
@@ -188,8 +190,8 @@ class StreamingForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
-            // System restarted the sticky service after background kill: enter foreground immediately and auto-resume
+        if (intent == null || intent.action == ACTION_AUTO_RESUME) {
+            // System restarted or watchdog woke the service after background kill: resume seamlessly
             startForegroundSafe(buildNotification("Restoring 24/7 live stream..."))
             acquireLocks()
             serviceScope.launch {
@@ -226,7 +228,8 @@ class StreamingForegroundService : Service() {
                     return@launch
                 }
 
-                StreamEngineState.addLog("System restarted service — auto-resuming live stream...")
+                userRequestedStop = false
+                StreamEngineState.addLog("Service auto-resumed after background interruption...")
                 startStreamingEngine(
                     url, key, quality, infinite, shuffle, auto8h,
                     dataCapEnabled, dataCapGb, quietEnabled,
@@ -240,10 +243,11 @@ class StreamingForegroundService : Service() {
         when (intent.action) {
             ACTION_STOP -> {
                 userRequestedStop = true
+                recordStopReason("Stopped by user")
                 serviceScope.launch {
                     try { StreamPreferences(applicationContext).saveWasStreaming(false) } catch (_: Exception) {}
                 }
-                stopStreaming()
+                stopStreaming(byUser = true)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -287,15 +291,46 @@ class StreamingForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        StreamEngineState.addLog("App swiped from Recents — keeping live stream running in background.")
+        if (!userRequestedStop) {
+            StreamEngineState.addLog("App swiped from Recents — scheduling keep-alive guard.")
+            recordStopReason("App swiped from Recents (auto-resume scheduled)")
+            scheduleRestartIfNeeded()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        StreamEngineState.addLog("Android foreground timeout hit (type=$fgsType). Re-posting notice...")
+        StreamEngineState.addLog("Android foreground timeout hit (type=$fgsType). Scheduling recovery notice...")
+        recordStopReason("Android OS foreground timeout (type=$fgsType)")
         postAlertNotification("Stream Interrupted by OS", "Android paused background streaming. Open LoopStream Pro and tap Start.")
-        stopStreaming()
+        stopStreaming(byUser = false)
         stopSelf()
+    }
+
+    private fun scheduleRestartIfNeeded() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val restartIntent = Intent(applicationContext, StreamingForegroundService::class.java).apply {
+                action = ACTION_AUTO_RESUME
+            }
+            val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(applicationContext, 9001, restartIntent, flags)
+            } else {
+                PendingIntent.getService(applicationContext, 9001, restartIntent, flags)
+            }
+            val triggerAt = SystemClock.elapsedRealtime() + 2500L
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        } catch (e: Exception) {
+            StreamEngineState.addLog("Auto-resume schedule notice: ${e.message}")
+        }
+    }
+
+    private fun recordStopReason(reason: String) {
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        CoroutineScope(Dispatchers.IO).launch {
+            try { StreamPreferences(applicationContext).saveLastStopReason("[$ts] $reason") } catch (_: Exception) {}
+        }
     }
 
     private fun startForegroundSafe(notification: Notification) {
@@ -410,6 +445,7 @@ class StreamingForegroundService : Service() {
     ) {
         streamingJob?.cancel()
         telemetryJob?.cancel()
+        watchdogJob?.cancel()
         activePublisher?.close()
         skipNextRequested = false
         thermalPaused = false
@@ -475,6 +511,21 @@ class StreamingForegroundService : Service() {
             }
         }
 
+        // Hung-socket watchdog: if a TLS write blocks >15s while LIVE, force-close socket so reconnect triggers immediately
+        watchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(5000)
+                if (StreamEngineState.state.value == StreamState.LIVE) {
+                    val idleMs = SystemClock.elapsedRealtime() - lastBytesSentTimestamp
+                    if (idleMs > 15_000L) {
+                        StreamEngineState.addLog("Watchdog: upload hung for ${idleMs / 1000}s — forcing clean reconnect...")
+                        activePublisher?.close()
+                        lastBytesSentTimestamp = SystemClock.elapsedRealtime()
+                    }
+                }
+            }
+        }
+
         streamingJob = serviceScope.launch {
             var retryAttempt = 0
             val backoffSequence = listOf(3000L, 5000L, 10000L, 15000L, 30000L)
@@ -485,6 +536,7 @@ class StreamingForegroundService : Service() {
             var pendingDataBytesToPersist = 0L
             var lastPersistWallMs = SystemClock.elapsedRealtime()
             var lastNotifWallMs = 0L
+            var lastNotificationPostMs = 0L
 
             while (isActive) {
                 val publisher = RtmpPublisher { msg -> StreamEngineState.addLog(msg) }
@@ -756,7 +808,8 @@ class StreamingForegroundService : Service() {
                                     val sendVideoNext = !videoDone && (audioDone || vTimeUs <= aTimeUs)
                                     val currentSampleUs = if (sendVideoNext) vTimeUs else aTimeUs
                                     val relMs = ((currentSampleUs - mediaOriginUs) / 1000L).coerceAtLeast(0L)
-                                    val packetTsMs = globalBaseTsMs + relMs
+                                    val rawPacketTsMs = globalBaseTsMs + relMs
+                                    val packetTsMs = if (rawPacketTsMs < lastSentTsMs - 500L) lastSentTsMs else rawPacketTsMs
 
                                     // Real-time monotonic pacing so YouTube receives smooth live frames
                                     val targetWallMs = streamStartWallMs + packetTsMs
@@ -865,8 +918,9 @@ class StreamingForegroundService : Service() {
                                             lastBitrateSampleWallMs = tickMs
                                             bytesAtLastBitrateSample = totalNow
                                         }
-                                        // Update notification every 4 seconds to avoid OEM notification rate-limit kills
-                                        if (elapsedTotal % 4L == 0L) {
+                                        // Update notification cleanly every 5 seconds to avoid OEM notification rate-limit kills
+                                        if (tickMs - lastNotificationPostMs >= 5000L) {
+                                            lastNotificationPostMs = tickMs
                                             updateNotification("Live: ${StreamEngineState.currentBitrateKbps.value} kbps | Loop #${StreamEngineState.loopCount.value} | ${formatBytes(StreamEngineState.sessionBytes.value)}")
                                         }
                                     }
@@ -889,6 +943,8 @@ class StreamingForegroundService : Service() {
 
                         if (playableVideosInCycle == 0) {
                             publisher.close()
+                            userRequestedStop = true
+                            recordStopReason("No compatible H.264 MP4 videos in playlist")
                             prefs.saveWasStreaming(false)
                             releaseLocks()
                             StreamEngineState.updateState(StreamState.ERROR)
@@ -946,6 +1002,8 @@ class StreamingForegroundService : Service() {
                         errMsg.contains("Rejected", ignoreCase = true) ||
                         errMsg.contains("Stream Key is empty", ignoreCase = true)
                     ) {
+                        userRequestedStop = true
+                        recordStopReason("YouTube rejected stream key: $errMsg")
                         prefs.saveWasStreaming(false)
                         releaseLocks()
                         StreamEngineState.updateState(StreamState.ERROR)
@@ -1095,15 +1153,20 @@ class StreamingForegroundService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(THERMAL_NOTIFICATION_ID, notification)
     }
 
-    private fun stopStreaming() {
+    private fun stopStreaming(byUser: Boolean) {
         streamingJob?.cancel()
         telemetryJob?.cancel()
+        watchdogJob?.cancel()
         activePublisher?.close()
         activePublisher = null
         serviceJob.cancelChildren()
         releaseLocks()
         StreamEngineState.updateState(StreamState.IDLE)
-        StreamEngineState.addLog("Streaming service stopped by user.")
+        if (byUser) {
+            StreamEngineState.addLog("Streaming service stopped by user.")
+        } else {
+            StreamEngineState.addLog("Streaming service interrupted by system.")
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -1115,7 +1178,11 @@ class StreamingForegroundService : Service() {
             }
         } catch (_: Exception) {
         }
-        stopStreaming()
+        if (!userRequestedStop && StreamEngineState.state.value != StreamState.IDLE && StreamEngineState.state.value != StreamState.ERROR) {
+            recordStopReason("Service destroyed by Android OS (auto-resume scheduled)")
+            scheduleRestartIfNeeded()
+        }
+        stopStreaming(byUser = userRequestedStop)
         serviceJob.cancel()
         super.onDestroy()
     }

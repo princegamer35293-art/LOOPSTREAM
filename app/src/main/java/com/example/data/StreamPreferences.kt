@@ -42,6 +42,7 @@ class StreamPreferences(private val context: Context) {
         val PLAYLIST_META = stringPreferencesKey("playlist_meta")
         val WAS_STREAMING = booleanPreferencesKey("was_streaming")
         val AI_AUTO_HEAL = booleanPreferencesKey("ai_auto_heal")
+        val LAST_STOP_REASON = stringPreferencesKey("last_stop_reason")
     }
 
     val serverUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[SERVER_URL] ?: "rtmps://a.rtmps.youtube.com/live2" }
@@ -80,6 +81,7 @@ class StreamPreferences(private val context: Context) {
     val thermalGuardEnabledFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[THERMAL_GUARD_ENABLED] ?: true }
     val wasStreamingFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[WAS_STREAMING] ?: false }
     val aiAutoHealFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[AI_AUTO_HEAL] ?: true }
+    val lastStopReasonFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[LAST_STOP_REASON] ?: "" }
     val playlistMetaFlow: Flow<List<String>> = context.dataStore.data.map { prefs ->
         val raw = prefs[PLAYLIST_META] ?: ""
         if (raw.isBlank()) emptyList() else raw.split("|||")
@@ -133,6 +135,10 @@ class StreamPreferences(private val context: Context) {
 
     suspend fun saveAiAutoHealEnabled(enabled: Boolean) {
         context.dataStore.edit { it[AI_AUTO_HEAL] = enabled }
+    }
+
+    suspend fun saveLastStopReason(reason: String) {
+        context.dataStore.edit { it[LAST_STOP_REASON] = reason }
     }
 
     suspend fun savePlaylist(uris: List<String>, names: List<String>, metas: List<String> = emptyList()) {

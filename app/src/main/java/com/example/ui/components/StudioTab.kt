@@ -482,9 +482,11 @@ fun StudioTab(
                                 if (needsSha1Copy) {
                                     OutlinedButton(
                                         onClick = {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("APK SHA-1", signingSha1))
-                                            Toast.makeText(context, "Copied SHA-1: $signingSha1", Toast.LENGTH_LONG).show()
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            if (cm != null) {
+                                                cm.setPrimaryClip(ClipData.newPlainText("APK SHA-1", signingSha1))
+                                                Toast.makeText(context, "Copied SHA-1: $signingSha1", Toast.LENGTH_LONG).show()
+                                            }
                                         },
                                         modifier = Modifier
                                             .heightIn(min = 48.dp)
