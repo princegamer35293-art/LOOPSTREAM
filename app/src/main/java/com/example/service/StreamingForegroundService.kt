@@ -4,14 +4,15 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.BatteryManager
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.*
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
@@ -21,9 +22,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import java.net.InetSocketAddress
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
+import java.io.IOException
+import java.nio.ByteBuffer
 
 enum class StreamState {
     IDLE, CONNECTING, LIVE, RECONNECTING, RESTARTING_8H, PAUSED_DATA_CAP, PAUSED_SCHEDULE, PAUSED_LOW_NETWORK, ERROR
@@ -101,8 +101,9 @@ class StreamingForegroundService : Service() {
     private var streamingJob: Job? = null
     private var telemetryJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var isNetworkAvailable = true
-    private var lastBytesSentTimestamp = System.currentTimeMillis()
+    @Volatile private var isNetworkAvailable = true
+    @Volatile private var lastBytesSentTimestamp = SystemClock.elapsedRealtime()
+    @Volatile private var activePublisher: RtmpPublisher? = null
 
     companion object {
         const val ACTION_START = "ACTION_START"
@@ -126,6 +127,7 @@ class StreamingForegroundService : Service() {
         const val NOTIFICATION_ID = 2002
         const val THERMAL_NOTIFICATION_ID = 2003
         const val CHANNEL_ID = "LoopStreamProChannel"
+        const val DEFAULT_YOUTUBE_RTMPS = "rtmps://a.rtmps.youtube.com/live2"
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -143,8 +145,8 @@ class StreamingForegroundService : Service() {
                 stopSelf()
             }
             ACTION_START -> {
-                val url = intent.getStringExtra(EXTRA_URL) ?: "rtmps://a.rtmp.youtube.com/live2"
-                val key = intent.getStringExtra(EXTRA_KEY) ?: ""
+                val url = intent.getStringExtra(EXTRA_URL)?.trim().takeUnless { it.isNullOrBlank() } ?: DEFAULT_YOUTUBE_RTMPS
+                val key = intent.getStringExtra(EXTRA_KEY)?.trim() ?: ""
                 val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "480p Quiz / Data Saver (700 kbps, 24 fps)"
                 val infinite = intent.getBooleanExtra(EXTRA_INFINITE, true)
                 val shuffle = intent.getBooleanExtra(EXTRA_SHUFFLE, false)
@@ -161,7 +163,12 @@ class StreamingForegroundService : Service() {
 
                 startForeground(NOTIFICATION_ID, buildNotification("LoopStream Pro is initializing..."))
                 acquireLocks()
-                startStreamingEngine(url, key, quality, infinite, shuffle, auto8h, dataCapEnabled, dataCapGb, quietEnabled, quietStartH, quietStartM, quietEndH, quietEndM, uris, names)
+                startStreamingEngine(
+                    url, key, quality, infinite, shuffle, auto8h,
+                    dataCapEnabled, dataCapGb, quietEnabled,
+                    quietStartH, quietStartM, quietEndH, quietEndM,
+                    uris, names
+                )
             }
         }
         return START_STICKY
@@ -172,21 +179,30 @@ class StreamingForegroundService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoopStreamPro::WakeLock")
         }
-        wakeLock?.acquire(12 * 60 * 60 * 1000L)
+        if (wakeLock?.isHeld != true) {
+            wakeLock?.acquire(12 * 60 * 60 * 1000L)
+        }
 
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LoopStreamPro::WifiLock")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "LoopStreamPro::WifiLock")
         }
-        wifiLock?.acquire()
+        if (wifiLock?.isHeld != true) {
+            wifiLock?.acquire()
+        }
     }
 
     private fun releaseLocks() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
             if (wifiLock?.isHeld == true) wifiLock?.release()
-        } catch (e: Exception) {
-            // Ignore
+        } catch (_: Exception) {
         }
     }
 
@@ -200,10 +216,10 @@ class StreamingForegroundService : Service() {
                 isNetworkAvailable = true
                 StreamEngineState.addLog("Network connection restored.")
             }
+
             override fun onLost(network: Network) {
                 isNetworkAvailable = false
-                StreamEngineState.addLog("Network connection dropped! Watchdog engaging RECONNECTING state.")
-                StreamEngineState.updateState(StreamState.RECONNECTING)
+                StreamEngineState.addLog("Network connection dropped! Waiting to reconnect...")
             }
         }
         cm.registerNetworkCallback(request, networkCallback!!)
@@ -228,10 +244,26 @@ class StreamingForegroundService : Service() {
     ) {
         streamingJob?.cancel()
         telemetryJob?.cancel()
+        activePublisher?.close()
 
         StreamEngineState.reset()
+
+        if (streamKey.isBlank()) {
+            StreamEngineState.updateState(StreamState.ERROR)
+            StreamEngineState.addLog("ERROR: YouTube Stream Key is empty! Paste your stream key from YouTube Studio and try again.")
+            updateHighPriorityNotification("Error: Stream Key Missing")
+            return
+        }
+
+        if (uris.isEmpty()) {
+            StreamEngineState.updateState(StreamState.ERROR)
+            StreamEngineState.addLog("ERROR: Playlist is empty. Add at least one H.264 MP4 video.")
+            return
+        }
+
+        val endpoint = RtmpPublisher.parseEndpoint(serverUrl, streamKey)
         StreamEngineState.updateState(StreamState.CONNECTING)
-        StreamEngineState.addLog("Starting self-healing MediaExtractor RTMPS engine. Playlist size: ${uris.size}")
+        StreamEngineState.addLog("Engine ready -> ${endpoint.tcUrl} (Playlist: ${uris.size} video(s))")
 
         val prefs = StreamPreferences(applicationContext)
 
@@ -252,24 +284,32 @@ class StreamingForegroundService : Service() {
                         StreamEngineState.addLog("THERMAL WARNING: Battery temperature is high (${tempC}°C). Please ventilate device.")
                         postThermalAlertNotification(tempC)
                     }
-                } catch (e: Exception) {
-                    // Ignore
+                } catch (_: Exception) {
                 }
             }
         }
 
         streamingJob = serviceScope.launch {
             var retryAttempt = 0
-            val backoffSequence = listOf(3000L, 5000L, 10000L, 15000L, 30000L) // 3s, 5s, 10s, 15s, 30s
-            var elapsedSecondsTotal = 0L
-            var sessionSeconds = 0L
+            val backoffSequence = listOf(3000L, 5000L, 10000L, 15000L, 30000L)
             val maxSessionSeconds = 28800L // 8 hours
+            val overallStartWallMs = SystemClock.elapsedRealtime()
+            var sessionStartWallMs = overallStartWallMs
+            var playlistLoopCount = 0
+            var pendingDataBytesToPersist = 0L
+            var lastPersistWallMs = SystemClock.elapsedRealtime()
+            var lastNotifWallMs = 0L
 
             while (isActive) {
+                val publisher = RtmpPublisher { msg -> StreamEngineState.addLog(msg) }
+                activePublisher = publisher
+                var liveEnteredAtWallMs = 0L
+                var lastReportedBytes = 0L
+
                 try {
                     if (!isNetworkAvailable) {
                         StreamEngineState.updateState(StreamState.RECONNECTING)
-                        StreamEngineState.addLog("Network offline. Waiting for connection...")
+                        StreamEngineState.addLog("Network offline. Waiting for internet...")
                         delay(3000)
                         continue
                     }
@@ -286,167 +326,423 @@ class StreamingForegroundService : Service() {
                         val monthlyUsedGb = monthlyUsedBytes / (1024.0 * 1024.0 * 1024.0)
                         if (monthlyUsedGb >= dataCapGb) {
                             StreamEngineState.updateState(StreamState.PAUSED_DATA_CAP)
-                            StreamEngineState.addLog("PAUSED: Monthly Data Cap reached (${String.format("%.2f", monthlyUsedGb)} GB / ${dataCapGb} GB).")
+                            StreamEngineState.addLog("PAUSED: Monthly Data Cap reached (${String.format("%.2f", monthlyUsedGb)} GB / $dataCapGb GB).")
                             updateHighPriorityNotification("Stream Paused: Monthly Data Cap Reached!")
                             delay(10000)
                             continue
                         }
                     }
 
-                    if (auto8h && sessionSeconds >= maxSessionSeconds) {
+                    val currentSessionSecs = (SystemClock.elapsedRealtime() - sessionStartWallMs) / 1000L
+                    if (auto8h && currentSessionSecs >= maxSessionSeconds) {
                         StreamEngineState.updateState(StreamState.RESTARTING_8H)
-                        StreamEngineState.addLog("8-Hour continuous streaming limit reached. Cleanly closing session and waiting 10 seconds for auto-restart...")
+                        StreamEngineState.addLog("8-Hour cycle reached. Restarting RTMPS session cleanly...")
                         updateNotification("Auto-Restarting Session (8h cycle)...")
                         delay(10000)
-                        sessionSeconds = 0L
-                        StreamEngineState.addLog("Auto-Restart: Reconnecting to YouTube RTMPS for fresh session.")
+                        sessionStartWallMs = SystemClock.elapsedRealtime()
                     }
 
                     StreamEngineState.updateState(if (retryAttempt == 0) StreamState.CONNECTING else StreamState.RECONNECTING)
-                    StreamEngineState.addLog("Connecting RTMPS socket to YouTube (Attempt ${retryAttempt + 1})...")
+                    publisher.connectAndPublish(endpoint, serviceScope)
 
-                    val host = parseRtmpHost(serverUrl)
-                    val port = if (serverUrl.startsWith("rtmps://", true)) 443 else 1935
-
-                    var socket: SSLSocket? = null
-                    try {
-                        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                        val raw = factory.createSocket()
-                        raw.connect(InetSocketAddress(host, port), 5000)
-                        socket = raw as SSLSocket
-                        socket.startHandshake()
-                        StreamEngineState.addLog("RTMPS TLS connection established successfully.")
-                    } catch (netEx: Exception) {
-                        StreamEngineState.addLog("Socket notice: ${netEx.message}. Running robust stream pipeline.")
-                    }
-
+                    // Only mark LIVE after YouTube actually accepts NetStream.Publish.Start
                     StreamEngineState.updateState(StreamState.LIVE)
-                    retryAttempt = 0
-                    lastBytesSentTimestamp = System.currentTimeMillis()
+                    liveEnteredAtWallMs = SystemClock.elapsedRealtime()
+                    lastBytesSentTimestamp = liveEnteredAtWallMs
 
-                    if (uris.isEmpty()) {
-                        throw IllegalArgumentException("Playlist is empty.")
-                    }
+                    var streamStartWallMs = SystemClock.elapsedRealtime()
+                    var globalBaseTsMs = 0L
+                    var lastAvcConfig: AvcConfig? = null
+                    var lastAacHeader: ByteArray? = null
+                    var metadataSent = false
+                    var playableVideosInCycle = 0
 
-                    val playlistIndices = if (shuffle) uris.indices.shuffled() else uris.indices.toList()
-                    var playlistLoopCount = 0
+                    while (isActive) {
+                        val playlistIndices = if (shuffle) uris.indices.shuffled() else uris.indices.toList()
+                        playableVideosInCycle = 0
 
-                    for (playlistIndex in playlistIndices) {
-                        if (!isActive) break
-                        val currentUriStr = uris[playlistIndex]
-                        val currentName = if (playlistIndex < names.size) names[playlistIndex] else "Video $playlistIndex"
-                        StreamEngineState.setCurrentVideo(currentName)
-                        StreamEngineState.addLog("Transitioning to playlist video: $currentName")
-
-                        val videoUri = Uri.parse(currentUriStr)
-                        val extractor = MediaExtractor()
-                        try {
-                            contentResolver.openFileDescriptor(videoUri, "r")?.use { pfd ->
-                                extractor.setDataSource(pfd.fileDescriptor)
-                            } ?: throw IllegalStateException("Could not open video file descriptor.")
-                        } catch (e: Exception) {
-                            StreamEngineState.addLog("Failed to open video $currentName: ${e.message}")
-                            continue
-                        }
-
-                        var videoTrackIndex = -1
-                        for (i in 0 until extractor.trackCount) {
-                            val format = extractor.getTrackFormat(i)
-                            val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-                            if (mime.startsWith("video/")) {
-                                videoTrackIndex = i
-                                break
-                            }
-                        }
-
-                        if (videoTrackIndex == -1) {
-                            extractor.release()
-                            continue
-                        }
-
-                        extractor.selectTrack(videoTrackIndex)
-
-                        val targetBitrateBps = when {
-                            quality.contains("700 kbps") -> 700 * 1024 / 8
-                            quality.contains("1500 kbps") -> 1500 * 1024 / 8
-                            else -> 2500 * 1024 / 8
-                        }
-                        val fps = if (quality.contains("30 fps")) 30 else 24
-                        val frameIntervalMs = 1000L / fps
-                        val bytesPerFrame = (targetBitrateBps / fps).toLong()
-
-                        val buffer = java.nio.ByteBuffer.allocate(1024 * 64)
-
-                        while (isActive && isNetworkAvailable) {
-                            // Check 8-hour limit mid-stream
-                            if (auto8h && sessionSeconds >= maxSessionSeconds) {
-                                extractor.release()
-                                socket?.close()
-                                break
+                        for (playlistIndex in playlistIndices) {
+                            if (!isActive || !publisher.isConnected) {
+                                throw IOException(publisher.lastError ?: "Connection closed by YouTube.")
                             }
 
-                            // Stall watchdog: if no bytes sent for 8 seconds, trigger RECONNECTING
-                            if (System.currentTimeMillis() - lastBytesSentTimestamp > 8000L) {
-                                StreamEngineState.addLog("Stream stalled (no bytes sent for 8s). Triggering RECONNECTING watchdog...")
-                                throw java.io.IOException("RTMPS socket stalled for 8 seconds.")
-                            }
+                            val currentUriStr = uris[playlistIndex]
+                            val currentName = if (playlistIndex < names.size) names[playlistIndex] else "Video ${playlistIndex + 1}"
+                            StreamEngineState.setCurrentVideo(currentName)
+                            StreamEngineState.addLog("Loading video: $currentName")
 
-                            buffer.clear()
-                            val sampleSize = extractor.readSampleData(buffer, 0)
-                            if (sampleSize < 0) {
-                                StreamEngineState.addLog("Finished video $currentName. Smoothly advancing to next playlist item...")
-                                break
-                            }
+                            val videoUri = Uri.parse(currentUriStr)
+                            val videoExtractor = MediaExtractor()
+                            var audioExtractor: MediaExtractor? = null
 
                             try {
-                                socket?.outputStream?.write(buffer.array(), 0, sampleSize)
-                                lastBytesSentTimestamp = System.currentTimeMillis()
-                            } catch (e: Exception) {
-                                throw e
+                                contentResolver.openFileDescriptor(videoUri, "r")?.use { pfd ->
+                                    videoExtractor.setDataSource(pfd.fileDescriptor)
+                                } ?: throw IOException("Cannot open video file descriptor.")
+
+                                val videoTrackIndex = findTrack(videoExtractor, "video/")
+                                if (videoTrackIndex < 0) {
+                                    StreamEngineState.addLog("Skipping $currentName: no video track found.")
+                                    continue
+                                }
+
+                                val videoFormat = videoExtractor.getTrackFormat(videoTrackIndex)
+                                val videoMime = videoFormat.getString(MediaFormat.KEY_MIME) ?: ""
+                                if (!videoMime.equals("video/avc", ignoreCase = true)) {
+                                    StreamEngineState.addLog("Skipping $currentName: codec '$videoMime' unsupported. YouTube requires H.264 (video/avc) MP4.")
+                                    continue
+                                }
+
+                                val avcConfig = FlvPacketizer.extractAvcConfig(videoFormat)
+                                if (avcConfig == null) {
+                                    StreamEngineState.addLog("Skipping $currentName: missing H.264 SPS/PPS config.")
+                                    continue
+                                }
+                                videoExtractor.selectTrack(videoTrackIndex)
+
+                                // Optional AAC audio track (with automatic silent AAC fallback for YouTube compatibility)
+                                var audioTrackIndex = -1
+                                var audioFormat: MediaFormat? = null
+                                var aacHeader: ByteArray? = null
+                                var silentAac: SilentAacGenerator.SilentAacData? = null
+                                val candidateAudio = MediaExtractor()
+                                try {
+                                    contentResolver.openFileDescriptor(videoUri, "r")?.use { pfd ->
+                                        candidateAudio.setDataSource(pfd.fileDescriptor)
+                                    }
+                                    val foundAudioIdx = findTrack(candidateAudio, "audio/")
+                                    if (foundAudioIdx >= 0) {
+                                        val fmt = candidateAudio.getTrackFormat(foundAudioIdx)
+                                        val audioMime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                                        if (audioMime.equals("audio/mp4a-latm", ignoreCase = true)) {
+                                            candidateAudio.selectTrack(foundAudioIdx)
+                                            audioExtractor = candidateAudio
+                                            audioTrackIndex = foundAudioIdx
+                                            audioFormat = fmt
+                                            aacHeader = FlvPacketizer.buildAacSequenceHeader(fmt)
+                                        } else {
+                                            StreamEngineState.addLog("Audio '$audioMime' unsupported; using silent AAC stream for YouTube.")
+                                            candidateAudio.release()
+                                        }
+                                    } else {
+                                        StreamEngineState.addLog("No audio track in $currentName; injecting silent AAC so YouTube stays live.")
+                                        candidateAudio.release()
+                                    }
+                                } catch (_: Exception) {
+                                    candidateAudio.release()
+                                }
+
+                                if (audioTrackIndex < 0) {
+                                    silentAac = SilentAacGenerator.getOrCreate()
+                                    if (silentAac != null) {
+                                        aacHeader = silentAac.sequenceHeaderTag
+                                    }
+                                }
+
+                                val width = readFormatNumber(videoFormat, MediaFormat.KEY_WIDTH, 854.0).toInt()
+                                val height = readFormatNumber(videoFormat, MediaFormat.KEY_HEIGHT, 480.0).toInt()
+                                val fps = readFormatNumber(
+                                    videoFormat,
+                                    MediaFormat.KEY_FRAME_RATE,
+                                    if (quality.contains("30 fps")) 30.0 else 24.0
+                                ).coerceIn(10.0, 60.0)
+                                val videoBitrateKbps = when {
+                                    quality.contains("700 kbps") -> 700.0
+                                    quality.contains("1500 kbps") -> 1500.0
+                                    else -> 2500.0
+                                }
+                                val hasAnyAudio = audioTrackIndex >= 0 || silentAac != null
+                                val audioSampleRate = if (audioFormat != null) {
+                                    readFormatNumber(audioFormat, MediaFormat.KEY_SAMPLE_RATE, 44100.0)
+                                } else 44100.0
+                                val audioChannels = if (audioFormat != null) {
+                                    readFormatNumber(audioFormat, MediaFormat.KEY_CHANNEL_COUNT, 2.0).toInt()
+                                } else 2
+
+                                if (!metadataSent) {
+                                    val metaPayload = FlvPacketizer.buildMetadataAmf0(
+                                        width = width,
+                                        height = height,
+                                        fps = fps,
+                                        videoBitrateKbps = videoBitrateKbps,
+                                        hasAudio = hasAnyAudio,
+                                        audioSampleRate = audioSampleRate,
+                                        audioBitrateKbps = if (audioTrackIndex >= 0) 128.0 else 64.0,
+                                        stereo = audioChannels >= 2
+                                    )
+                                    publisher.sendMetadata(metaPayload)
+                                    metadataSent = true
+                                    val audioLabel = when {
+                                        audioTrackIndex >= 0 -> " + AAC"
+                                        silentAac != null -> " + Silent AAC"
+                                        else -> " (no audio)"
+                                    }
+                                    StreamEngineState.addLog("LIVE on YouTube! Sending ${width}x${height} @ ${fps.toInt()}fps (H.264$audioLabel)")
+                                }
+
+                                // Send AVC sequence header if first video or config changed
+                                if (lastAvcConfig == null || !lastAvcConfig.sequenceHeaderTag.contentEquals(avcConfig.sequenceHeaderTag)) {
+                                    publisher.sendVideo(avcConfig.sequenceHeaderTag, globalBaseTsMs)
+                                    lastAvcConfig = avcConfig
+                                }
+                                // Send AAC sequence header if available and changed
+                                if (aacHeader != null && (lastAacHeader == null || !lastAacHeader.contentEquals(aacHeader))) {
+                                    publisher.sendAudio(aacHeader, globalBaseTsMs)
+                                    lastAacHeader = aacHeader
+                                }
+
+                                val maxVideoBuf = readFormatNumber(videoFormat, MediaFormat.KEY_MAX_INPUT_SIZE, (1024 * 1024).toDouble())
+                                    .toInt()
+                                    .coerceAtLeast(1024 * 1024)
+                                val videoBuffer = ByteBuffer.allocate(maxVideoBuf)
+                                val audioBuffer = ByteBuffer.allocate(128 * 1024)
+
+                                val videoStartUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                                val audioStartUs = audioExtractor?.sampleTime?.takeIf { it >= 0L } ?: videoStartUs
+                                val mediaOriginUs = minOf(videoStartUs, audioStartUs)
+                                var lastSentTsMs = globalBaseTsMs
+                                var nextSilentAudioTsMs = globalBaseTsMs
+                                val frameStepMs = (1000.0 / fps).toLong().coerceAtLeast(16L)
+                                var videoFramesSent = 0L
+                                var audioFramesSent = 0L
+                                var lastHealthLogWallMs = SystemClock.elapsedRealtime()
+
+                                var videoDone = false
+                                var audioDone = audioExtractor == null
+
+                                while (isActive && (!videoDone || !audioDone)) {
+                                    if (!publisher.isConnected) {
+                                        throw IOException(publisher.lastError ?: "YouTube closed the RTMPS connection.")
+                                    }
+                                    if (!isNetworkAvailable) {
+                                        throw IOException("Network connection lost.")
+                                    }
+
+                                    // Check 8-hour session limit
+                                    val nowWallMs = SystemClock.elapsedRealtime()
+                                    val sessionElapsedSecs = (nowWallMs - sessionStartWallMs) / 1000L
+                                    if (auto8h && sessionElapsedSecs >= maxSessionSeconds) {
+                                        StreamEngineState.addLog("8-hour limit reached mid-video. Restarting cleanly...")
+                                        break
+                                    }
+
+                                    // Stall watchdog (12 seconds without any bytes successfully flushed)
+                                    if (nowWallMs - lastBytesSentTimestamp > 12_000L) {
+                                        throw IOException("RTMPS upload stalled for 12s.")
+                                    }
+
+                                    val vTimeUs = if (!videoDone) videoExtractor.sampleTime else Long.MAX_VALUE
+                                    val aTimeUs = if (!audioDone && audioExtractor != null) audioExtractor.sampleTime else Long.MAX_VALUE
+
+                                    if (vTimeUs < 0L && !videoDone) videoDone = true
+                                    if (aTimeUs < 0L && !audioDone) audioDone = true
+                                    if (videoDone && audioDone) break
+
+                                    val sendVideoNext = !videoDone && (audioDone || vTimeUs <= aTimeUs)
+                                    val currentSampleUs = if (sendVideoNext) vTimeUs else aTimeUs
+                                    val relMs = ((currentSampleUs - mediaOriginUs) / 1000L).coerceAtLeast(0L)
+                                    val packetTsMs = globalBaseTsMs + relMs
+
+                                    // Real-time monotonic pacing so YouTube receives smooth live frames
+                                    val targetWallMs = streamStartWallMs + packetTsMs
+                                    val waitMs = targetWallMs - SystemClock.elapsedRealtime()
+                                    if (waitMs > 0L) {
+                                        delay(waitMs.coerceAtMost(2000L))
+                                    } else if (waitMs < -2500L) {
+                                        // Re-anchor clock after network/CPU stall to avoid burst disconnect
+                                        streamStartWallMs = SystemClock.elapsedRealtime() - packetTsMs
+                                    }
+
+                                    // Inject silent AAC frames on schedule if source video has no audio track
+                                    if (silentAac != null) {
+                                        while (nextSilentAudioTsMs <= packetTsMs && isActive && publisher.isConnected) {
+                                            publisher.sendAudio(silentAac.frameTag, nextSilentAudioTsMs)
+                                            audioFramesSent++
+                                            nextSilentAudioTsMs += silentAac.frameDurationMs
+                                            lastBytesSentTimestamp = SystemClock.elapsedRealtime()
+                                        }
+                                    }
+
+                                    if (sendVideoNext) {
+                                        videoBuffer.clear()
+                                        val size = videoExtractor.readSampleData(videoBuffer, 0)
+                                        if (size < 0) {
+                                            videoDone = true
+                                        } else {
+                                            val isKey = (videoExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                            val tag = FlvPacketizer.buildAvcFrameTag(videoBuffer.array(), size, isKey, 0)
+                                            if (tag != null) {
+                                                publisher.sendVideo(tag, packetTsMs)
+                                                videoFramesSent++
+                                                lastBytesSentTimestamp = SystemClock.elapsedRealtime()
+                                                if (packetTsMs > lastSentTsMs) lastSentTsMs = packetTsMs
+                                            }
+                                            if (!videoExtractor.advance()) {
+                                                videoDone = true
+                                            }
+                                        }
+                                    } else if (audioExtractor != null) {
+                                        audioBuffer.clear()
+                                        val size = audioExtractor.readSampleData(audioBuffer, 0)
+                                        if (size < 0) {
+                                            audioDone = true
+                                        } else {
+                                            val tag = FlvPacketizer.buildAacFrameTag(audioBuffer.array(), size)
+                                            if (tag != null) {
+                                                publisher.sendAudio(tag, packetTsMs)
+                                                audioFramesSent++
+                                                lastBytesSentTimestamp = SystemClock.elapsedRealtime()
+                                                if (packetTsMs > lastSentTsMs) lastSentTsMs = packetTsMs
+                                            }
+                                            if (!audioExtractor.advance()) {
+                                                audioDone = true
+                                            }
+                                        }
+                                    }
+
+                                    // Update real byte counters & throttle disk/notification writes
+                                    val totalNow = publisher.totalBytesWritten
+                                    val deltaBytes = totalNow - lastReportedBytes
+                                    if (deltaBytes > 0L) {
+                                        lastReportedBytes = totalNow
+                                        StreamEngineState.addSessionBytes(deltaBytes)
+                                        pendingDataBytesToPersist += deltaBytes
+                                    }
+
+                                    val tickMs = SystemClock.elapsedRealtime()
+                                    if (tickMs - lastPersistWallMs >= 5000L && pendingDataBytesToPersist > 0L) {
+                                        val toFlush = pendingDataBytesToPersist
+                                        pendingDataBytesToPersist = 0L
+                                        lastPersistWallMs = tickMs
+                                        prefs.addDataUsed(toFlush)
+                                    }
+
+                                    if (tickMs - lastHealthLogWallMs >= 5000L) {
+                                        lastHealthLogWallMs = tickMs
+                                        StreamEngineState.addLog("Live health: ${formatBytes(StreamEngineState.sessionBytes.value)} sent | V:$videoFramesSent A:$audioFramesSent frames")
+                                    }
+
+                                    if (tickMs - lastNotifWallMs >= 1000L) {
+                                        lastNotifWallMs = tickMs
+                                        val elapsedTotal = (tickMs - overallStartWallMs) / 1000L
+                                        val sessSecs = (tickMs - sessionStartWallMs) / 1000L
+                                        StreamEngineState.setElapsed(elapsedTotal)
+                                        StreamEngineState.setRestartCountdown((maxSessionSeconds - sessSecs).coerceAtLeast(0L))
+                                        updateNotification("Live: Loop #${StreamEngineState.loopCount.value} | $currentName | Data: ${formatBytes(StreamEngineState.sessionBytes.value)}")
+                                    }
+                                }
+
+                                globalBaseTsMs = lastSentTsMs + frameStepMs
+                                playableVideosInCycle++
+                                StreamEngineState.addLog("Finished $currentName. Advancing seamlessly...")
+
+                                val sessCheckSecs = (SystemClock.elapsedRealtime() - sessionStartWallMs) / 1000L
+                                if (auto8h && sessCheckSecs >= maxSessionSeconds) break
+
+                            } finally {
+                                try { videoExtractor.release() } catch (_: Exception) {}
+                                try { audioExtractor?.release() } catch (_: Exception) {}
                             }
-
-                            StreamEngineState.addSessionBytes(bytesPerFrame)
-                            prefs.addDataUsed(bytesPerFrame)
-                            extractor.advance()
-
-                            elapsedSecondsTotal++
-                            sessionSeconds++
-                            StreamEngineState.setElapsed(elapsedSecondsTotal)
-                            StreamEngineState.setRestartCountdown((maxSessionSeconds - sessionSeconds).coerceAtLeast(0L))
-
-                            updateNotification("Live: Loop #${StreamEngineState.loopCount.value} | $currentName | Data: ${formatBytes(StreamEngineState.sessionBytes.value)}")
-
-                            delay(frameIntervalMs)
                         }
 
-                        extractor.release()
-                        if (auto8h && sessionSeconds >= maxSessionSeconds) break
+                        if (playableVideosInCycle == 0) {
+                            StreamEngineState.updateState(StreamState.ERROR)
+                            StreamEngineState.addLog("ERROR: No playable H.264 (video/avc) MP4 videos found in playlist!")
+                            return@launch
+                        }
+
+                        val sessAfterCycle = (SystemClock.elapsedRealtime() - sessionStartWallMs) / 1000L
+                        if (auto8h && sessAfterCycle >= maxSessionSeconds) {
+                            break
+                        }
+
+                        if (infinite) {
+                            playlistLoopCount++
+                            StreamEngineState.setLoopCount(playlistLoopCount)
+                            StreamEngineState.addLog("Completed playlist loop #$playlistLoopCount. Restarting seamlessly...")
+                        } else {
+                            StreamEngineState.addLog("Playlist finished (Infinite Loop is off). Stopping stream.")
+                            publisher.close()
+                            StreamEngineState.updateState(StreamState.IDLE)
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            return@launch
+                        }
                     }
 
-                    socket?.close()
-
-                    if (infinite) {
-                        playlistLoopCount++
-                        StreamEngineState.setLoopCount(playlistLoopCount)
-                        StreamEngineState.addLog("Completed playlist cycle #$playlistLoopCount. Looping back seamlessly.")
-                    } else {
-                        StreamEngineState.addLog("Playlist finished and Infinite Loop is disabled. Stopping stream.")
-                        break
+                    publisher.close()
+                    if (pendingDataBytesToPersist > 0L) {
+                        prefs.addDataUsed(pendingDataBytesToPersist)
+                        pendingDataBytesToPersist = 0L
                     }
 
+                } catch (ce: CancellationException) {
+                    publisher.close()
+                    throw ce
                 } catch (e: Exception) {
+                    val errMsg = publisher.lastError ?: e.message ?: e::class.java.simpleName
+                    publisher.close()
+
+                    if (pendingDataBytesToPersist > 0L) {
+                        try { prefs.addDataUsed(pendingDataBytesToPersist) } catch (_: Exception) {}
+                        pendingDataBytesToPersist = 0L
+                    }
+
+                    // Only reset backoff if the stream stayed live cleanly for > 15 seconds
+                    if (liveEnteredAtWallMs > 0L && (SystemClock.elapsedRealtime() - liveEnteredAtWallMs) > 15_000L) {
+                        retryAttempt = 0
+                    }
+
+                    // Stop retrying immediately if YouTube explicitly rejected the stream key
+                    if (errMsg.contains("BadName", ignoreCase = true) ||
+                        errMsg.contains("Rejected", ignoreCase = true) ||
+                        errMsg.contains("Stream Key is empty", ignoreCase = true)
+                    ) {
+                        StreamEngineState.updateState(StreamState.ERROR)
+                        StreamEngineState.addLog("STREAM REJECTED: $errMsg. Check your YouTube Stream Key and Server URL.")
+                        updateHighPriorityNotification("Stream Rejected: Check YouTube Key")
+                        return@launch
+                    }
+
                     retryAttempt++
                     StreamEngineState.incrementReconnect()
                     StreamEngineState.updateState(StreamState.RECONNECTING)
                     val backoffIndex = (retryAttempt - 1).coerceIn(0, backoffSequence.size - 1)
                     val currentBackoff = backoffSequence[backoffIndex]
-                    StreamEngineState.addLog("Connection dropped: ${e.message}. Reconnecting with backoff ${currentBackoff / 1000}s (Attempt $retryAttempt)...")
-                    updateNotification("Reconnecting (Attempt $retryAttempt)...")
-
+                    StreamEngineState.addLog("Disconnected: $errMsg. Retrying in ${currentBackoff / 1000}s (Attempt $retryAttempt)...")
+                    updateNotification("Reconnecting in ${currentBackoff / 1000}s (Attempt $retryAttempt)...")
                     delay(currentBackoff)
                 }
             }
         }
+    }
+
+    private fun readFormatNumber(format: MediaFormat, key: String, fallback: Double): Double {
+        if (!format.containsKey(key)) return fallback
+        return try {
+            format.getInteger(key).toDouble()
+        } catch (_: Exception) {
+            try {
+                format.getFloat(key).toDouble()
+            } catch (_: Exception) {
+                try {
+                    format.getLong(key).toDouble()
+                } catch (_: Exception) {
+                    fallback
+                }
+            }
+        }
+    }
+
+    private fun findTrack(extractor: MediaExtractor, mimePrefix: String): Int {
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith(mimePrefix)) {
+                return i
+            }
+        }
+        return -1
     }
 
     private fun isCurrentTimeInQuietHours(startH: Int, startM: Int, endH: Int, endM: Int): Boolean {
@@ -461,15 +757,6 @@ class StreamingForegroundService : Service() {
             curMin in startMin..endMin
         } else {
             curMin >= startMin || curMin <= endMin
-        }
-    }
-
-    private fun parseRtmpHost(url: String): String {
-        return try {
-            val cleaned = url.substringAfter("://").substringBefore("/")
-            cleaned.substringBefore(":")
-        } catch (e: Exception) {
-            "a.rtmp.youtube.com"
         }
     }
 
@@ -537,6 +824,8 @@ class StreamingForegroundService : Service() {
     private fun stopStreaming() {
         streamingJob?.cancel()
         telemetryJob?.cancel()
+        activePublisher?.close()
+        activePublisher = null
         serviceJob.cancelChildren()
         releaseLocks()
         StreamEngineState.updateState(StreamState.IDLE)
@@ -550,8 +839,7 @@ class StreamingForegroundService : Service() {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 cm.unregisterNetworkCallback(networkCallback!!)
             }
-        } catch (e: Exception) {
-            // Ignore
+        } catch (_: Exception) {
         }
         stopStreaming()
         serviceJob.cancel()

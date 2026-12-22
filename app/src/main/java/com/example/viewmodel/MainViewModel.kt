@@ -14,8 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 
 data class PlaylistItem(val uri: String, val name: String)
 
@@ -23,7 +21,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = StreamPreferences(application)
 
-    val serverUrl: StateFlow<String> = prefs.serverUrlFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "rtmps://a.rtmp.youtube.com/live2")
+    val serverUrl: StateFlow<String> = prefs.serverUrlFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "rtmps://a.rtmps.youtube.com/live2")
     val streamKey: StateFlow<String> = prefs.streamKeyFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
     val quality: StateFlow<String> = prefs.qualityFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "480p Quiz / Data Saver (700 kbps, 24 fps)")
     val infiniteLoop: StateFlow<Boolean> = prefs.infiniteLoopFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
@@ -138,25 +136,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testConnection() {
         viewModelScope.launch {
-            StreamEngineState.addLog("Testing internet connectivity to YouTube RTMPS endpoint...")
-            val success = withContext(Dispatchers.IO) {
+            val endpoint = com.example.service.RtmpPublisher.parseEndpoint(serverUrl.value, streamKey.value)
+            StreamEngineState.addLog("Testing ${if (endpoint.useTls) "RTMPS" else "RTMP"} endpoint ${endpoint.host}:${endpoint.port}...")
+            val result = withContext(Dispatchers.IO) {
                 try {
-                    val url = URL("https://www.youtube.com")
-                    val conn = url.openConnection() as HttpURLConnection
-                    conn.connectTimeout = 4000
-                    conn.readTimeout = 4000
-                    conn.connect()
-                    val responseCode = conn.responseCode
-                    conn.disconnect()
-                    responseCode in 200..399
+                    val socket = if (endpoint.useTls) {
+                        val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+                        val ssl = factory.createSocket() as javax.net.ssl.SSLSocket
+                        try {
+                            val params = ssl.sslParameters
+                            params.serverNames = listOf(javax.net.ssl.SNIHostName(endpoint.host))
+                            ssl.sslParameters = params
+                        } catch (_: Exception) {
+                        }
+                        ssl.connect(java.net.InetSocketAddress(endpoint.host, endpoint.port), 6000)
+                        ssl.startHandshake()
+                        ssl
+                    } else {
+                        java.net.Socket().apply {
+                            connect(java.net.InetSocketAddress(endpoint.host, endpoint.port), 6000)
+                        }
+                    }
+                    socket.close()
+                    null
                 } catch (e: Exception) {
-                    false
+                    e.message ?: e::class.java.simpleName
                 }
             }
-            if (success) {
-                StreamEngineState.addLog("Connection test SUCCESS: Internet is fully reachable.")
+            if (result == null) {
+                StreamEngineState.addLog("Connection test SUCCESS: ${endpoint.host}:${endpoint.port} is reachable.")
             } else {
-                StreamEngineState.addLog("Connection test FAILED: Could not reach target network.")
+                StreamEngineState.addLog("Connection test FAILED: $result")
             }
         }
     }
@@ -168,6 +178,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (uris.isEmpty()) {
             StreamEngineState.addLog("Cannot start stream: Playlist is empty.")
+            return
+        }
+        if (streamKey.value.isBlank()) {
+            StreamEngineState.addLog("Cannot start stream: Enter your YouTube Stream Key first.")
             return
         }
 

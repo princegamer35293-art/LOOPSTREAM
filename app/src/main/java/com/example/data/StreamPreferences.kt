@@ -30,7 +30,7 @@ class StreamPreferences(private val context: Context) {
         val PLAYLIST_NAMES = stringPreferencesKey("playlist_names")
     }
 
-    val serverUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[SERVER_URL] ?: "rtmps://a.rtmp.youtube.com/live2" }
+    val serverUrlFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[SERVER_URL] ?: "rtmps://a.rtmps.youtube.com/live2" }
     val streamKeyFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[STREAM_KEY] ?: "" }
     val qualityFlow: Flow<String> = context.dataStore.data.map { prefs -> prefs[QUALITY] ?: "480p Quiz / Data Saver (700 kbps, 24 fps)" }
     val infiniteLoopFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[INFINITE_LOOP] ?: true }
